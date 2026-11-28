@@ -57,6 +57,24 @@ const FAIL_LIMIT: u8 = 3;
 /// 之内，前移不会越过行尾折行。
 const CUF_MAX: u16 = 9;
 
+/// 零尺寸兜底视口（跨平台启动稳定性）：
+///
+/// 0 列/0 行不是「终端很小」，而是 winsize 尚未同步——`script` 等伪终端
+/// 在非 TTY 父进程下、ConPTY 初始化瞬间、tmux/screen 重连前后、远程 pty
+/// 未回传尺寸时都会出现。原样交给 ratatui 会得到 0x0 缓冲：每帧照常写
+/// 出但没有任何内容，用户看到的是「白屏卡死」且日志无错误。此处按最小
+/// 可用视口上报，真实尺寸随后由 Resize 事件纠正。
+const FALLBACK_COLS: u16 = 80;
+const FALLBACK_ROWS: u16 = 24;
+
+/// 尺寸归一：仅替换 0 值，非零尺寸原样透传（不做上限钳制）。
+pub(crate) fn sane_size(width: u16, height: u16) -> Size {
+    Size {
+        width: if width == 0 { FALLBACK_COLS } else { width },
+        height: if height == 0 { FALLBACK_ROWS } else { height },
+    }
+}
+
 /// 帧字节缓冲后端：持有 writer 本体，把一帧的 diff 编码进 `out`，
 /// `flush()` 时一次 `write_all` 写出。
 pub(crate) struct BufferedBackend<W: Write> {
@@ -318,16 +336,13 @@ impl<W: Write> Backend for BufferedBackend<W> {
 
     fn size(&self) -> io::Result<Size> {
         let (width, height) = crossterm::terminal::size()?;
-        Ok(Size { width, height })
+        Ok(sane_size(width, height))
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
         let ws = crossterm::terminal::window_size()?;
         Ok(WindowSize {
-            columns_rows: Size {
-                width: ws.columns,
-                height: ws.rows,
-            },
+            columns_rows: sane_size(ws.columns, ws.rows),
             pixels: Size {
                 width: ws.width,
                 height: ws.height,

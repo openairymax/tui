@@ -51,6 +51,18 @@ fn new_frame_is_empty() {
     assert_eq!(b.write_count(), 0);
 }
 
+/// 零尺寸兜底：0 列/0 行按 80x24 上报，非零尺寸原样透传。
+///
+/// 回归背景：`script` 在非 TTY 父进程下创建的伪终端 winsize 为 0x0，
+/// 未归一化时 ratatui 缓冲为 0x0，整屏无内容且循环照跑（白屏卡死）。
+#[test]
+fn zero_size_falls_back_to_usable_viewport() {
+    assert_eq!(sane_size(0, 0), Size { width: 80, height: 24 });
+    assert_eq!(sane_size(0, 40), Size { width: 80, height: 40 });
+    assert_eq!(sane_size(120, 0), Size { width: 120, height: 24 });
+    assert_eq!(sane_size(120, 40), Size { width: 120, height: 40 });
+}
+
 #[test]
 fn draw_encodes_symbol_and_color() {
     let (mut b, _) = backend();
