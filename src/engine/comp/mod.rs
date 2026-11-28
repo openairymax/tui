@@ -23,6 +23,7 @@
 
 pub(crate) mod reg;
 pub(crate) mod table;
+pub(crate) mod tree;
 
 use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::{buffer::Buffer, layout::Rect};
@@ -65,6 +66,10 @@ pub(crate) enum Act {
     Top,
     Bottom,
     Select(usize),
+    /// 多选：`id` 的选中态被切换（tree 的 Space/Enter/左键）。
+    Toggle(usize),
+    /// 多选：全选（true）或全不选（false），对应 Ctrl+A。
+    ToggleAll(bool),
 }
 
 /// 组件四段式契约。

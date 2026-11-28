@@ -291,6 +291,8 @@ fn apply(app: &mut App, table: &Table<HallBoardEntry>, act: Act) -> bool {
             app.board_cursor = table.selected();
             true
         }
+        // 多选动作由 tree 组件产生，看板无多选面，落到这里视为无操作。
+        Act::Toggle(_) | Act::ToggleAll(_) => false,
         Act::None => false,
     }
 }
