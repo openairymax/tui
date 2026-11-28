@@ -111,11 +111,11 @@ fn derive_session_title_truncates_and_falls_back() {
     assert_eq!(derive_session_title("   "), "（空会话）");
 }
 
-/// B1（0.1.18）V1.1/V1.3：普通对话轮 Gated 策略——无指代信号的新主题输入
-/// **不注入任何历史**：旧 assistant 全文条数恒为 0（上下文串轮根因消除），
-/// msgs 退化为单条（本轮增强 prompt）。
+/// B1（0.1.18）V1.3 + r49 修订：普通对话轮 Gated 策略——无指代信号时只带
+/// **最近一轮**（2 条），更早轮次的旧 assistant 全文条数恒为 0；不再退化为
+/// 零历史，避免隐式追问（"改一下"）因缺上一轮而答非所问。
 #[test]
-fn b1_gated_drops_history_for_new_topic() {
+fn b1_gated_keeps_only_last_round_for_new_topic() {
     let _h = crate::test_env::Home::new("b1-gated-new");
     let mut app = App::new("agents/main.agent.yaml");
     app.add_message(MessageRole::User, "什么是阶跃函数？".to_string());
@@ -124,7 +124,20 @@ fn b1_gated_drops_history_for_new_topic() {
 
     let prompt = app.build_context_prompt("介绍你自己");
     let history = app.build_history_messages(&prompt, "介绍你自己", HistoryPolicy::Gated);
-    assert!(history.is_none(), "新主题输入不得携带历史: {:?}", history);
+    let history = history.expect("应带最近一轮背景");
+    let arr = history.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "最近一轮 + 本轮: {:?}", arr);
+    assert_eq!(arr[0]["role"], "user");
+    assert_eq!(arr[1]["role"], "assistant");
+    assert_eq!(arr[2]["role"], "user");
+    assert!(
+        arr[0]["content"].as_str().unwrap().contains("以下为历史对话"),
+        "首条应带历史前缀标记"
+    );
+    assert!(
+        arr[1]["content"].as_str().unwrap().contains("历史对话到此结束"),
+        "末条历史应带结束标记"
+    );
 }
 
 /// B1（0.1.18）V1.2：指代消解输入（短输入/指代词）保留**最近一轮**

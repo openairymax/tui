@@ -191,11 +191,13 @@ impl App {
             rounds.push((role, msg.content.clone()));
         }
         if policy == HistoryPolicy::Gated {
-            if !needs_anaphora_history(input) {
-                return None;
-            }
-            // 只保留最近一轮（末尾两条）：指代消解通常只涉及上一轮
-            let start = rounds.len().saturating_sub(2);
+            /* 0.1.21 r49：无指代信号的普通追问（"改一下/再来一遍/换成中文"）
+             * 同样需要上一轮才能理解——旧实现直接不注入，模型只能反问，
+             * 用户侧观感即「答非所问」。这里改为**有界**注入：默认最近
+             * 一轮（2 条），命中指代/延续信号时放宽到最近三轮（6 条）；
+             * 更早轮次仍不注入，保留 B1 消除「续写旧题」的初衷。 */
+            let keep = if needs_anaphora_history(input) { 6 } else { 2 };
+            let start = rounds.len().saturating_sub(keep);
             rounds.drain(..start);
         }
         if rounds.is_empty() {
