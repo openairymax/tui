@@ -388,9 +388,10 @@ async fn run_tui(cli: &Cli, boot: &Boot) -> Result<engine::exit::Code> {
     }
 
     // ── Phase 3d: 会话恢复 --resume（Codex sessions / Claude /resume，P0）──
+    // 启动早期镜像尚未水合，直接读 recent 只能拿到空集（旧实现因此形同
+    // 空操作）。这里只登记待办，由主循环在 mem_d 水合就绪后执行。
     if cli.resume {
-        let n = app.resume_session();
-        info!("Session resume: restored {} messages", n);
+        app.request_resume(std::time::Instant::now());
     }
 
     // ── Phase 3b: 启动期连接探测与首帧并发（§6.1 #1）──
@@ -499,6 +500,10 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
         app.pump_replay(now_ms);
         // 历史还原（D-14）：mem_d 水合就绪后一次性按 conv 回填各 tab。
         if app.poll_history_restore() {
+            sched.push(Lane::Panel);
+        }
+        // --resume 待办（r49）：水合就绪或等待超时后执行一次会话恢复。
+        if app.poll_resume(std::time::Instant::now()) {
             sched.push(Lane::Panel);
         }
         let beats = sched.advance(now_ms);
@@ -775,6 +780,12 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
                     }
                     _ => {}
                 }
+            }
+            // 尺寸变化（跨平台启动稳定性）：ConPTY / tmux / 远程 pty 常在
+            // 首帧后才回传真实 winsize。显式置脏补一帧，让 0x0 兜底视口
+            // （backend::sane_size）尽快切到真实尺寸，不必等下一个时钟节拍。
+            Event::Resize(_, _) => {
+                sched.push(Lane::Panel);
             }
             _ => {}
         }
