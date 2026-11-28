@@ -41,21 +41,82 @@ impl App {
         false
     }
 
+    /// 登记一次 `--resume` 请求（0.1.21 r49）：不在启动早期立即执行。
+    ///
+    /// 启动时 `refresh_mem_mirrors` 刚下发，镜像为空；此刻读 recent 必然
+    /// 得 0 条，旧实现因此把 `--resume` 变成「空操作 + 一句没历史」。改为
+    /// 置待办，由主循环在镜像就绪后调用 `poll_resume` 真正执行；超过
+    /// `RESUME_WAIT_MS` 仍未就绪则用现有镜像兜底，避免网关不可用时无声等待。
+    pub fn request_resume(&mut self, now: Instant) {
+        self.resume_pending = true;
+        self.resume_deadline = Some(now + Duration::from_millis(crate::budget::RESUME_WAIT_MS));
+        log::info!("resume_session: deferred until memory hydrate ready");
+    }
+
+    /// 推进 `--resume` 待办，返回是否执行了恢复（供主循环补帧）。
+    ///
+    /// 就绪即执行；未就绪但已过等待窗口则兜底执行（此时镜像可能是部分
+    /// 数据，恢复条数以实际读出为准，不谎报）。
+    pub fn poll_resume(&mut self, now: Instant) -> bool {
+        if !self.resume_pending {
+            return false;
+        }
+        let expired = self.resume_deadline.is_some_and(|t| now >= t);
+        if !self.memory.is_ready() && !expired {
+            return false;
+        }
+        self.resume_pending = false;
+        self.resume_deadline = None;
+        let n = self.resume_session();
+        log::info!("resume_session: executed after hydrate (ready={}, n={n})", self.memory.is_ready());
+        true
+    }
+
     /// 会话恢复（--resume）：把记忆库最近的对话入回放队列，由主循环
     /// 100ms 节流逐条上屏（§6.1 #2），历史时间戳原样复用（§6.6 #5）。
     ///
     /// 对标 Codex sessions / Claude /resume：恢复最近 user/assistant 轮次
     /// （上限 30 条），新会话开篇即可看到上次上下文。
+    ///
+    /// 优先按当前 tab 的 conv 取记录（多会话下不串话）；该 conv 无记录时
+    /// 回退到全局最近 30 条（首启无布局的场景）。若历史已由 D-14 的
+    /// `restore_history` 按 conv 回填，则只补记账、不重复入队回放。
     pub fn resume_session(&mut self) -> usize {
-        let recent = self.memory.recent(30);
+        let conv = self.active_conv();
+        let mut recent = match conv.as_deref() {
+            Some(c) => self.memory.records_of(c),
+            None => Vec::new(),
+        };
         if recent.is_empty() {
+            recent = self.memory.recent(30);
+        }
+        recent.truncate(30);
+        let count = recent
+            .iter()
+            .filter(|r| r.role == "user" || r.role == "assistant")
+            .count();
+        if self.history_restored {
+            if count == 0 {
+                self.add_message(
+                    MessageRole::System,
+                    "没有可恢复的历史会话（--resume 未找到记忆）。".to_string(),
+                );
+            } else {
+                self.add_message(
+                    MessageRole::System,
+                    format!("已恢复最近会话（{count} 条历史）。"),
+                );
+            }
+            return count;
+        }
+        if count == 0 {
             self.add_message(
                 MessageRole::System,
                 "没有可恢复的历史会话（--resume 未找到记忆）。".to_string(),
             );
             return 0;
         }
-        let mut count = 0;
+        let mut queued = 0;
         for rec in recent.iter().rev() {
             let role = match rec.role.as_str() {
                 "user" => MessageRole::User,
@@ -66,12 +127,12 @@ impl App {
              * 的 reasoning 字段只取 content，推理原文不得借恢复通道上屏。 */
             self.replay
                 .push_back((role, rec.content.clone(), rec.timestamp.clone()));
-            count += 1;
+            queued += 1;
         }
-        self.replay_total = count;
+        self.replay_total = queued;
         self.replay_at_ms = 0;
-        log::info!("resume_session: queued {} messages", count);
-        count
+        log::info!("resume_session: queued {} messages", queued);
+        queued
     }
 
     /// 回放泵（§6.1 #2）：每 `REPLAY_INTERVAL_MS` 上屏一条；排空时落

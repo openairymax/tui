@@ -454,6 +454,11 @@ pub struct App {
     replay_at_ms: u64,
     /// 历史还原已执行（D-14）：mem_d 水合就绪后一次性按 conv 回填会话。
     history_restored: bool,
+    /// `--resume` 待执行标志（0.1.21 r49）：启动早期镜像尚未水合，立即读
+    /// recent 只能拿到空集；把恢复推迟到水合就绪（或超时兜底）之后再执行。
+    resume_pending: bool,
+    /// 等待水合的超时时刻：到点仍未就绪则用现有镜像执行并说明原因。
+    resume_deadline: Option<Instant>,
 }
 
 impl App {

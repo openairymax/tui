@@ -206,6 +206,8 @@ impl App {
             replay_total: 0,
             replay_at_ms: 0,
             history_restored: false,
+            resume_pending: false,
+            resume_deadline: None,
         }
     }
 }
