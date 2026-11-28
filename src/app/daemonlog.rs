@@ -27,6 +27,34 @@ pub fn log_dir() -> PathBuf {
     crate::paths::log_dir()
 }
 
+/// 候选日志目录（按优先级、去重）。
+///
+/// 两套口径必须同时读（0.1.21 r49）：
+/// 1) `AIRY_LOG_DIR` / `$AIRY_HOME/data/agentrt/logs` —— TUI、install.sh、
+///    doctor 的约定目录；
+/// 2) `$AIRY_HOME/logs` —— supervisor_d 的 `decl.c` 与 `proc.c` 实际落盘
+///    目录（`<log>/<name>.out`）。
+/// 此前只读 1)，而守护日志写在 2)，导致 /dlogs 面板恒空——恰好打掉
+/// 「短命令起不来」时唯一的定因证据。
+pub fn log_dirs() -> Vec<PathBuf> {
+    let primary = log_dir();
+    let mut dirs = vec![primary.clone()];
+    let fallback = crate::paths::airy_home().join("logs");
+    if fallback != primary {
+        dirs.push(fallback);
+    }
+    dirs
+}
+
+/// 多目录尾读：依次合并各目录结果；单目录失败不影响其他目录。
+pub async fn tail_dirs(dirs: &[PathBuf]) -> Vec<LogEntry> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        out.extend(tail_all(dir).await);
+    }
+    out
+}
+
 /// 单文件尾读：从文件末尾向前取一个字节窗，返回窗口内至多 TAIL 行。
 /// 首行若被窗口截断（start>0）则丢弃，避免半行误导。
 async fn tail_lines(path: &Path) -> Vec<String> {
@@ -88,8 +116,9 @@ pub fn parse_line(line: &str, daemon: &str) -> LogEntry {
     }
 }
 
-/// 目录尾读汇总：枚举顶层 *.log 按文件名排序，逐文件取尾部拼接。
-/// 文件内保持原有顺序（越靠后越新），文件间不跨文件混排。
+/// 目录尾读汇总：枚举顶层 `*.log` 与 supervisor 的 `*.out`，按文件名
+/// 排序，逐文件取尾部拼接。文件内保持原有顺序（越靠后越新），文件间
+/// 不跨文件混排。
 pub async fn tail_all(dir: &Path) -> Vec<LogEntry> {
     let mut rd = match tokio::fs::read_dir(dir).await {
         Ok(rd) => rd,
@@ -98,7 +127,7 @@ pub async fn tail_all(dir: &Path) -> Vec<LogEntry> {
     let mut files: Vec<PathBuf> = Vec::new();
     while let Ok(Some(e)) = rd.next_entry().await {
         let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) == Some("log") {
+        if matches!(p.extension().and_then(|x| x.to_str()), Some("log" | "out")) {
             files.push(p);
         }
     }
