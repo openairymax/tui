@@ -199,10 +199,11 @@ impl ImeEngine {
             }
         }
         candidates.push(PathBuf::from("share/agentrt/ime/airy_ime.dat"));
-        // 开发布局：词典随 TUI 宿主落在 CLI 源码树（伞仓 sdk/tui → agent-workload/agentrt）
+        // 开发布局：词典随 Rust TUI 宿主落在 CLI 源码树（伞仓 sdk/tui → agent-workload/agentrt）。
+        // P1-6：旧 C TUI 退役后词典由 src/tui/ime/data 迁至 tools/airy_cli/data。
         candidates.push(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../agentrt/tools/airy_cli/src/tui/ime/data/airy_ime.dat"),
+                .join("../../agentrt/tools/airy_cli/data/airy_ime.dat"),
         );
         candidates.into_iter().find(|p| p.is_file())
     }
