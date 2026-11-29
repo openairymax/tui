@@ -15,6 +15,10 @@
 //   - 导航越界夹取不回绕；左键折叠、右键展开，折叠态按 id 记忆。
 //   - 多选开关关闭时，Space/Enter 都走单选 `Select(id)`，上层无需分支。
 
+// 组件先落地契约与回归，面板接线随后（X3-14）：未接线期间实例化点只在
+// 测试内，按仓库既有口径对非测试构建豁免死代码，而非删除实现丢掉回归。
+#![cfg_attr(not(test), allow(dead_code))]
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     buffer::Buffer,

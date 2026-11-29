@@ -67,8 +67,11 @@ pub(crate) enum Act {
     Bottom,
     Select(usize),
     /// 多选：`id` 的选中态被切换（tree 的 Space/Enter/左键）。
+    /// 构造点目前在 tree 组件与测试内，面板接线前对非测试构建豁免死代码。
+    #[cfg_attr(not(test), allow(dead_code))]
     Toggle(usize),
     /// 多选：全选（true）或全不选（false），对应 Ctrl+A。
+    #[cfg_attr(not(test), allow(dead_code))]
     ToggleAll(bool),
 }
 

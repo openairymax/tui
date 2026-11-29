@@ -34,6 +34,7 @@ pub fn log_dir() -> PathBuf {
 ///    doctor 的约定目录；
 /// 2) `$AIRY_HOME/logs` —— supervisor_d 的 `decl.c` 与 `proc.c` 实际落盘
 ///    目录（`<log>/<name>.out`）。
+///
 /// 此前只读 1)，而守护日志写在 2)，导致 /dlogs 面板恒空——恰好打掉
 /// 「短命令起不来」时唯一的定因证据。
 pub fn log_dirs() -> Vec<PathBuf> {
