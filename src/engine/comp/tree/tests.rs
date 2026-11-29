@@ -194,3 +194,36 @@ fn empty_tree_is_inert() {
     assert_eq!(t.event(Input::Key(key(KeyCode::Down))), Act::None);
     assert_eq!(t.event(Input::Key(key(KeyCode::Enter))), Act::None);
 }
+
+/// 深 10 层引导线对齐：非末子层画 `│`，末子层留白，本级取 `├─`/`└─`。
+#[test]
+fn deep_ten_level_guides_align() {
+    // root → a（有兄弟 b，故 depth1 竖线延续）→ n2 → … → n9，共 10 层。
+    let mut deep = Node::new(99, "n9");
+    for i in (2..=8).rev() {
+        deep = Node::new(90 + i, format!("n{i}")).child(deep);
+    }
+    let a = Node::new(2, "a").child(deep);
+    let b = Node::new(3, "b");
+    let mut t = Tree::new(vec![Node::new(1, "root").child(a).child(b)]);
+    for id in [1usize, 2, 92, 93, 94, 95, 96, 97, 98] {
+        t.expand(id);
+    }
+    let lines = snapshot(&mut t, 48, 11);
+    // a 非末子 → `├─`；b 末子 → `└─`；根层无连接符。
+    assert!(lines[1].starts_with("   ├─ ▾ a"), "line1={:?}", lines[1]);
+    assert_eq!(t.cursor_id(), Some(1));
+    // 第 10 层：depth0 留白、depth1 竖线延续、depth2~8 留白，末尾 `└─`。
+    let want = format!("{}│  {}└─ · n9", "   ", "   ".repeat(7));
+    assert!(
+        lines[9].starts_with(&want),
+        "line9={:?} want={:?}",
+        lines[9],
+        want
+    );
+    // 引导线不越界：每行显示宽度都不超过 48。
+    for l in &lines {
+        assert!(grid::width(l) <= 48, "overflow: {:?}", l);
+    }
+    assert_eq!(t.measure(Size { w: 48, h: 11 }).h, 11);
+}

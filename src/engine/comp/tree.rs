@@ -51,11 +51,17 @@ impl Node {
 }
 
 /// 可见行：对 roots 按展开集合展开后的一个节点，`depth` 用于缩进与父级回溯。
+///
+/// `guides` 记录祖先是「末子」的位图（第 d 位=深度 d 的祖先是否末子），
+/// 渲染时据此决定该层画 `│` 还是留白；`last` 表示本节点在同级中是否末子，
+/// 决定 `├─` / `└─`。位图随遍历下传，不为每行分配 Vec。
 #[derive(Clone, Copy)]
 struct Row<'a> {
     node: &'a Node,
     depth: u16,
     has_children: bool,
+    last: bool,
+    guides: u64,
 }
 
 /// 层级列表组件。数据由调用方以快照方式传入，折叠/选中状态自持。
@@ -108,20 +114,35 @@ impl Tree {
     }
 
     fn flatten(&self) -> Vec<Row<'_>> {
-        fn walk<'a>(nodes: &'a [Node], depth: u16, exp: &HashSet<usize>, out: &mut Vec<Row<'a>>) {
-            for n in nodes {
+        fn walk<'a>(
+            nodes: &'a [Node],
+            depth: u16,
+            exp: &HashSet<usize>,
+            guides: u64,
+            out: &mut Vec<Row<'a>>,
+        ) {
+            for (i, n) in nodes.iter().enumerate() {
+                let last = i + 1 == nodes.len();
                 out.push(Row {
                     node: n,
                     depth,
                     has_children: !n.children.is_empty(),
+                    last,
+                    guides,
                 });
                 if !n.children.is_empty() && exp.contains(&n.id) {
-                    walk(&n.children, depth + 1, exp, out);
+                    // 只把「父级是否末子」写进下传位图：渲染子行时，第 d 位
+                    // 对应深度 d 的祖先，末子留白、非末子画竖线。
+                    let mut next = guides;
+                    if last {
+                        next |= 1u64 << u32::from(depth.min(63));
+                    }
+                    walk(&n.children, depth + 1, exp, next, out);
                 }
             }
         }
         let mut out = Vec::new();
-        walk(&self.roots, 0, &self.expanded, &mut out);
+        walk(&self.roots, 0, &self.expanded, 0, &mut out);
         out
     }
 
@@ -271,7 +292,19 @@ impl Tree {
     }
 
     fn line(&self, r: Row<'_>) -> String {
-        let mut s = "  ".repeat(usize::from(r.depth));
+        let mut s = String::new();
+        // 祖先引导线：非末子画 `│`（延续竖线），末子留白对齐。
+        for d in 0..usize::from(r.depth) {
+            s.push_str(if (r.guides >> d) & 1 == 1 {
+                "   "
+            } else {
+                "│  "
+            });
+        }
+        // 本级入口：根节点不画连接符，其余按是否末子取 `└─` / `├─`。
+        if r.depth > 0 {
+            s.push_str(if r.last { "└─ " } else { "├─ " });
+        }
         if r.has_children {
             s.push_str(if self.expanded.contains(&r.node.id) {
                 "▾ "
@@ -299,7 +332,8 @@ impl Component for Tree {
         let extra = if self.multi { 2 } else { 0 };
         let mut w = 0usize;
         for r in &rows {
-            let indent = 2 * usize::from(r.depth);
+            // 每层引导 3 列；非根行再加 `├─`/`└─` 2 列；其后是展开符 2 列。
+            let indent = 3 * usize::from(r.depth) + if r.depth > 0 { 2 } else { 0 };
             let want = indent + 2 + extra + grid::width(&r.node.label);
             w = w.max(want);
         }

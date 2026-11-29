@@ -311,6 +311,20 @@ mod tests {
         );
     }
 
+    /// X6-03b：未知工具不得被隐藏——渲染文本保留原始 id，且不得出现「已隐藏」。
+    #[test]
+    fn unknown_tool_is_never_hidden() {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let m = msg(MessageRole::ToolCall, "weird_tool_xyz payload");
+        render(&mut lines, &m, 80, false, false);
+        let all: String = lines.iter().map(|l| l.to_string()).collect();
+        assert!(
+            all.contains("weird_tool_xyz"),
+            "未知工具须保留原始 id：{all}"
+        );
+        assert!(!all.contains("已隐藏"), "未知工具不得被隐藏：{all}");
+    }
+
     /// W2 宽度裁决：工具预览按显示宽度截断（列），全角首行不得越过 width；
     /// 且截断由 clip 自带省略号时不叠加第二个（多行提示仅在未截断时补）。
     #[test]
