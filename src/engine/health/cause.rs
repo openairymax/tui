@@ -56,6 +56,41 @@ const BACKEND: Cause = Cause {
     label: "后端服务内部错误",
     remedy: "airymaxrt logs llm_d",
 };
+const BUDGET: Cause = Cause {
+    code: "budget",
+    label: "token 预算已用尽，可按需提高上限后重试",
+    remedy: "airymaxrt doctor",
+};
+const TOOL_FUSE: Cause = Cause {
+    code: "tool",
+    label: "工具调用熔断（连续失败达到上限）",
+    remedy: "airymaxrt logs agent_d",
+};
+const DENIED: Cause = Cause {
+    code: "denied",
+    label: "工具调用被审批拒绝",
+    remedy: "airymaxrt doctor",
+};
+const EMPTY: Cause = Cause {
+    code: "empty",
+    label: "模型返回空结果",
+    remedy: "airymaxrt logs llm_d",
+};
+const AGENT: Cause = Cause {
+    code: "agent",
+    label: "Agent 执行内部错误",
+    remedy: "airymaxrt logs agent_d",
+};
+const UNMET: Cause = Cause {
+    code: "unmet",
+    label: "验收标准未满足",
+    remedy: "airymaxrt doctor",
+};
+const UNVERIFIED: Cause = Cause {
+    code: "unverified",
+    label: "校验器不可用，结果未经复核",
+    remedy: "airymaxrt doctor",
+};
 const UNKNOWN: Cause = Cause {
     code: "unknown",
     label: "未知错误，请查看日志",
@@ -72,6 +107,13 @@ pub(crate) fn from_wire(reason: &str) -> Option<Cause> {
         gen::AIRY_RS_REASON_CONFIG => Some(CONFIG),
         gen::AIRY_RS_REASON_PROVIDER => Some(UNREACH),
         gen::AIRY_RS_REASON_PROVIDER_ERR => Some(REJECT),
+        gen::AIRY_RS_REASON_BUDGET => Some(BUDGET),
+        gen::AIRY_RS_REASON_TOOL => Some(TOOL_FUSE),
+        gen::AIRY_RS_REASON_DENIED => Some(DENIED),
+        gen::AIRY_RS_REASON_EMPTY => Some(EMPTY),
+        gen::AIRY_RS_REASON_AGENT => Some(AGENT),
+        gen::AIRY_RS_REASON_UNMET => Some(UNMET),
+        gen::AIRY_RS_REASON_UNVERIFIED => Some(UNVERIFIED),
         _ => None,
     }
 }

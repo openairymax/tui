@@ -67,6 +67,28 @@ fn classify_handles_daemon_chinese_digest() {
 }
 
 #[test]
+fn wire_reason_covers_whole_vocabulary() {
+    // O-3：机制层 reason 词表共 10 个稳定值，若只映射 3 个，其余会落到
+    // 关键词路径并按文案漂移（例如 budget/denied 被误判 unknown）。
+    let cases = [
+        (gen::AIRY_RS_REASON_CONFIG, "config"),
+        (gen::AIRY_RS_REASON_PROVIDER, "unreachable"),
+        (gen::AIRY_RS_REASON_PROVIDER_ERR, "rejected"),
+        (gen::AIRY_RS_REASON_BUDGET, "budget"),
+        (gen::AIRY_RS_REASON_TOOL, "tool"),
+        (gen::AIRY_RS_REASON_DENIED, "denied"),
+        (gen::AIRY_RS_REASON_EMPTY, "empty"),
+        (gen::AIRY_RS_REASON_AGENT, "agent"),
+        (gen::AIRY_RS_REASON_UNMET, "unmet"),
+        (gen::AIRY_RS_REASON_UNVERIFIED, "unverified"),
+    ];
+    for (reason, want) in cases {
+        let got = from_wire(reason).unwrap_or_else(|| panic!("{reason} 未映射"));
+        assert_eq!(got.code, want, "reason={reason}");
+    }
+}
+
+#[test]
 fn wire_reason_outranks_summary() {
     // 摘要文案会被改写/本地化，归类只认载荷 reason（机制层权威）。
     let mut agg = ErrAgg::new();
