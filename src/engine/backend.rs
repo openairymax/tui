@@ -124,42 +124,50 @@ impl<W: Write> BufferedBackend<W> {
         self.sync = on;
     }
 
-    /// 当前是否包裹同步块。
+    /// 当前是否包裹同步块（仅用例断言，生产构建不编译）。
+    #[cfg(test)]
     pub(crate) fn sync_enabled(&self) -> bool {
         self.sync
     }
 
-    /// 连续写失败次数（X2-15a 判据用）。
+    /// 连续写失败次数（仅用例断言，生产构建不编译）。
+    #[cfg(test)]
     pub(crate) fn fail_count(&self) -> u8 {
         self.fails
     }
 
-    /// 当前写出档位（X2-30a）。
+    /// 当前写出档位（仅用例断言，生产构建不编译；生产读 `WriteLevel`）。
+    #[cfg(test)]
     pub(crate) fn level(&self) -> Ladder {
         self.level
     }
 
-    /// 是否已离开默认档（X2-15b 判据）。
+    /// 是否已离开默认档（仅用例断言，生产构建不编译）。
+    #[cfg(test)]
     pub(crate) fn degraded(&self) -> bool {
         !self.level.is_fused()
     }
 
-    /// 当前帧已编码但未写出的字节（只读）。
+    /// 当前帧已编码但未写出的字节（仅用例断言，生产构建不编译）。
+    #[cfg(test)]
     pub(crate) fn frame_bytes(&self) -> &[u8] {
         &self.out
     }
 
-    /// 取走当前帧字节（调用方自持写出，不经过 `flush`）。
+    /// 取走当前帧字节（仅用例断言，生产写出走 `flush`）。
+    #[cfg(test)]
     pub(crate) fn take_frame(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
     }
 
-    /// `flush()` 累计写次数（判据用）。
+    /// `flush()` 累计写次数（仅用例断言，生产构建不编译）。
+    #[cfg(test)]
     pub(crate) fn write_count(&self) -> usize {
         self.writes
     }
 
-    /// 累计定位次数（X2-07b 判据用）。
+    /// 累计定位次数（仅用例断言，生产构建不编译）。
+    #[cfg(test)]
     pub(crate) fn move_count(&self) -> usize {
         self.moves
     }

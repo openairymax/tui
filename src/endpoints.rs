@@ -25,3 +25,33 @@ pub(crate) const OLLAMA_URL: &str = "http://127.0.0.1:11434/v1";
 pub(crate) const SELFHOST_URL: &str = "http://127.0.0.1:11435/v1";
 /// vLLM / OpenAI 兼容入口（providers 适配器代码级默认）
 pub(crate) const PROVIDERS_URL: &str = "http://127.0.0.1:8080/v1";
+
+/// 环境变量覆盖：`AIRY_TUI_<NAME>_URL`，未设置或为空时回落到编译期默认值。
+fn env_url(var: &str, default: &'static str) -> &'static str {
+    let value = std::env::var(var).ok();
+    match value {
+        Some(v) if !v.trim().is_empty() => Box::leak(v.into_boxed_str()),
+        _ => default,
+    }
+}
+
+/// Ollama 入口（生产路径：向导「本地模型」预设读取）。
+pub(crate) fn ollama_url() -> &'static str {
+    use std::sync::OnceLock;
+    static URL: OnceLock<&'static str> = OnceLock::new();
+    URL.get_or_init(|| env_url("AIRY_TUI_OLLAMA_URL", OLLAMA_URL))
+}
+
+/// llama-server 自托管入口（环境可覆盖）。
+pub(crate) fn selfhost_url() -> &'static str {
+    use std::sync::OnceLock;
+    static URL: OnceLock<&'static str> = OnceLock::new();
+    URL.get_or_init(|| env_url("AIRY_TUI_SELFHOST_URL", SELFHOST_URL))
+}
+
+/// providers 适配器入口（环境可覆盖）。
+pub(crate) fn providers_url() -> &'static str {
+    use std::sync::OnceLock;
+    static URL: OnceLock<&'static str> = OnceLock::new();
+    URL.get_or_init(|| env_url("AIRY_TUI_PROVIDERS_URL", PROVIDERS_URL))
+}

@@ -671,11 +671,12 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
         // 与启动期 COLORFGBG 推断不同则热修正主题并补一帧，不重建终端。
         if let Some(probe) = probe.take() {
             let caps = probe.collect();
-            // X2-13a：DECRQM 2026 有肯定回执（无论当前开关）即启用同步包裹，
-            // 由后端在每片自包 `\e[?2026h/l`；未回包或明确不支持则保持关闭。
-            if caps.sync_usable() {
+            // X2-13a / X9-01：DECRQM 2026 有肯定回执且实验开关
+            // AIRY_TUI_EXP_FRAME_SYNC=1 时才启用同步包裹（默认关闭，回退逐段 write）。
+            // 由后端在每片自包 `\e[?2026h/l`；未回包、明确不支持或开关未开则保持关闭。
+            if caps.sync_usable() && crate::feature::gate::enabled("frame_sync") {
                 terminal.backend_mut().apply_sync(true);
-                info!("engine/probe: 同步输出可用（{:?}），启用 2026 包裹", caps.sync_output);
+                info!("engine/probe: 同步输出可用（{:?}），实验开关已开，启用 2026 包裹", caps.sync_output);
                 sched.push(Lane::Panel);
                 compose.invalidate();
             }

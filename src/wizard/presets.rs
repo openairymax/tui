@@ -107,7 +107,13 @@ pub(crate) fn preset_text(p: &Preset, src: PresetSource) -> &'static str {
         PresetSource::Mode => p.mode,
         PresetSource::ApiFormat => p.api_format,
         PresetSource::Label => p.label,
-        PresetSource::BaseUrl => p.base_url,
+        PresetSource::BaseUrl => {
+            if p.id == "local" {
+                crate::endpoints::ollama_url()
+            } else {
+                p.base_url
+            }
+        }
         PresetSource::Model => p.models[0],
     }
 }
