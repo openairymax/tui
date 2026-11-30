@@ -70,6 +70,7 @@ pub(crate) mod single;
 pub(crate) mod stats;
 pub(crate) mod term;
 pub(crate) mod timer;
+pub(crate) mod ttywatch;
 pub(crate) mod toast;
 pub(crate) mod ui_state;
 pub(crate) mod url;

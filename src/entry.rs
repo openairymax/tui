@@ -320,7 +320,11 @@ async fn run_tui(cli: &Cli, boot: &Boot) -> Result<engine::exit::Code> {
     // T-03（P0-8）：崩溃瞬间先还原终端再打印 panic 报文，用户保住 shell。
     engine::term::install_panic_hook();
     // N-1：TERM/HUP 只置标志，主循环收敛退出后由 run() 还原并按原信号自绝。
+    // 终端挂断守望（0.1.21）：pts 对端关闭后上游 crossterm 事件源会在
+    // EOF 上永久自旋（见 engine::ttywatch 模块注释），循环内检查全部失联，
+    // 必须由独立线程以 POLLHUP 裁决并强制退出。
     engine::signal::install();
+    engine::ttywatch::spawn();
 
     // Setup terminal —— RAII 守卫：acquire 失败/任何后续路径（run_app Err、
     // panic、exec）退出作用域时 Drop 完整还原，终端状态永不滞留。
@@ -492,6 +496,12 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
         if engine::signal::pending().is_some() {
             return Ok(engine::exit::Code::Ok);
         }
+        // 挂断快照兜底（0.1.21）：覆盖「poll 返回后、下拍等待前」终端已亡
+        // 的窗口；守望线程管等待中的挂断，这里管缝隙，判据同一（POLLHUP）。
+        if engine::ttywatch::check() {
+            warn!("engine/ttywatch: 终端已挂断（循环内快照），结束主循环");
+            return Ok(engine::exit::Code::Pipe);
+        }
         let now_ms = base.elapsed().as_millis() as u64;
         // 单调时刻注入（U12）：应用层不自行读时钟，健康时长/时间线/诊断
         // 快照全部以主循环时刻为准。
@@ -578,6 +588,9 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
         // 在途请求结果消费（流式增量 / 结果落定 / 审批待决议）。空闲期内部早退
         // 无开销；busy 期它是唯一的流式与落定入口——等待期不再有独立内层循环。
         // 事件管道投影消费（X1-26c）：增量上屏与终态落定都经此，空闲期早退。
+        // 空闲期后端回收（0.1.21）：后端子进程先亡时先收割再消费，避免
+        // 僵尸滞留与「管道已死却无人察觉」。
+        app.poll_backend();
         app.poll_lane();
         app.poll_pending(beats.has(Beat::Approvals));
         // 会话完成通知（§5.5 #5、§6.7 #4）：App 只生产语义，写出归终端层。

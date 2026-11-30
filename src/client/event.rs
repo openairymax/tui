@@ -257,6 +257,13 @@ impl EventClient {
         matches!(feed.alive(), Ok(None))
     }
 
+    /// 子进程终态：已退出并收割后返回 `Some`；`try_wait` 本身完成回收，
+    /// 因此空闲期轮询 `alive()` 顺带消灭僵尸（0.1.21）。
+    pub(crate) fn status(&self) -> Option<ExitStatus> {
+        let mut feed = lock(&self.inner.feed);
+        feed.alive().ok().flatten()
+    }
+
     /// 子进程标识（日志与诊断用）。
     pub(crate) fn pid(&self) -> u32 {
         lock(&self.inner.feed).pid()

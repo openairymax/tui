@@ -155,6 +155,11 @@ impl App {
         if args.confirmed {
             opts.insert("gccp_confirmed".into(), json!(true));
         }
+        // 懒重挂（0.1.21）：poll_backend 判死后句柄已清，发起新轮时先尝试
+        // 重建管道；瞬时崩溃在此自愈，重建失败则沿用下方既有报错路径。
+        if self.ev.is_none() {
+            self.attach_lane();
+        }
         if self.start_lane_turn(kind, prompt, Value::Object(opts)) {
             return true;
         }
@@ -168,6 +173,30 @@ impl App {
         );
         self.loading = false;
         false
+    }
+
+    /// 空闲期后端回收（0.1.21）：后端子进程先亡时收割并释放句柄。
+    ///
+    /// 此前 `alive()` 只在在途轮内被查（start_lane_turn / poll_lane），
+    /// 空闲期后端死亡既无人收割（留僵尸）也无任何提示，管道静默失效。
+    /// 本方法每拍由主循环调用：`try_wait` 微秒级；死亡即留原因、弹提示，
+    /// 并交由下一次 `start_turn` 懒重挂（瞬时崩溃可自愈，不吞轮次）。
+    pub fn poll_backend(&mut self) {
+        let Some(ev) = self.ev.as_ref() else {
+            return;
+        };
+        if ev.alive() {
+            return;
+        }
+        let pid = ev.pid();
+        let why = ev
+            .status()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "未知".to_string());
+        log::warn!("事件源子进程已退出（pid={pid}，{why}），已收割，待下轮重挂");
+        self.lane_err = Some(format!("事件管道已退出（{why}）"));
+        self.ev = None;
+        self.toast(format!("事件管道已退出（{why}），下一轮自动重挂"));
     }
 
     /// 消费事件投影：增量上屏、工具行收尾、终态并入 pending 落定通道。
@@ -311,6 +340,10 @@ fn first_err(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::lane_result;
+    use crate::client::event::EventClient;
+    use crate::engine::event::pipe::Spec;
+
+    use super::*;
 
     /// 终态 data 段只带统计量：会话号与正文由本轮补齐，结构解析不得失败。
     #[test]
@@ -318,5 +351,44 @@ mod tests {
         let r = lane_result(r#"{"status":"completed"}"#, "", "sess-1").unwrap();
         assert_eq!(r.session_id, "sess-1");
         assert_eq!(r.response, "");
+    }
+
+    /// 立即退出的子进程（后端先亡）：空闲期 poll_backend 必须判死、收割、
+    /// 留原因并释放句柄——僵尸不得滞留，管道不得静默失效。
+    #[cfg(any(unix, windows))]
+    fn quick_exit_spec() -> Spec {
+        #[cfg(unix)]
+        {
+            Spec::new("sh", &["-c", "exit 0"])
+        }
+        #[cfg(windows)]
+        {
+            Spec::new("cmd", &["/C", "exit 0"])
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn poll_backend_reaps_dead_child_and_leaves_reason() {
+        let _home = crate::test_env::Home::new("lane-backend");
+        let mut app = App::new("agents/main.agent.yaml");
+        app.ev = Some(EventClient::start(&quick_exit_spec()).expect("事件客户端可起"));
+
+        // 活着时不得误判；退出后在限期内必须被空闲期轮询回收。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.ev.is_some() && std::time::Instant::now() < deadline {
+            app.poll_backend();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.ev.is_none(), "后端死亡须被空闲期回收");
+        let why = app.lane_err.as_deref().unwrap_or_default();
+        assert!(
+            why.contains("事件管道已退出"),
+            "原因须落 lane_err，实际：{why:?}"
+        );
+
+        // 再次轮询不得复活句柄、不得恐慌（幂等）。
+        app.poll_backend();
+        assert!(app.ev.is_none());
     }
 }
