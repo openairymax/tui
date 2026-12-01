@@ -129,6 +129,54 @@ impl App {
         self.add_log("INFO", "状态查询（/status）".to_string());
     }
 
+    /// /theme 命令：查看（无参数）或切换（/theme dark|light|contrast）主题。
+    ///
+    /// 切换即时生效（渲染取色每次读当前档位，不重建终端、不打断输入）；
+    /// 只影响本进程，重启后回到 AIRY_TUI_THEME / 探测结论——持久偏好
+    /// 仍由 AIRY_TUI_THEME 表达，避免 TUI 另造一份配置权威。
+    pub(super) fn cmd_theme(&mut self, input: &str) {
+        use crate::style::ThemeMode;
+        let arg = input
+            .trim_start_matches("/theme")
+            .trim()
+            .to_ascii_lowercase();
+        let current = ThemeMode::current();
+        if arg.is_empty() {
+            let name = match current {
+                ThemeMode::Dark => "dark（暖石）",
+                ThemeMode::Light => "light（羊皮纸）",
+                ThemeMode::Contrast => "contrast（高对比）",
+            };
+            self.add_message(
+                MessageRole::System,
+                format!(
+                    "当前主题：{}\n切换：/theme <dark|light|contrast>（仅本进程；持久偏好用 AIRY_TUI_THEME）",
+                    name
+                ),
+            );
+            return;
+        }
+        let mode = match arg.as_str() {
+            "dark" | "深色" => ThemeMode::Dark,
+            "light" | "浅色" => ThemeMode::Light,
+            "contrast" | "high" | "hc" | "high-contrast" | "高对比" => ThemeMode::Contrast,
+            _ => {
+                self.add_message(
+                    MessageRole::System,
+                    format!("未知主题：{}（可选 dark / light / contrast）", arg),
+                );
+                return;
+            }
+        };
+        mode.set();
+        self.add_log("INFO", format!("主题切换为 {:?}（/theme）", mode));
+        self.add_message(
+            MessageRole::System,
+            format!("主题已切换：{:?}（仅本进程；持久偏好用 AIRY_TUI_THEME）", mode),
+        );
+        self.toast(format!("主题已切换：{:?}", mode));
+    }
+
     /// /skills 命令：列出共享技能库（任务成功后自动沉淀的可复用技能）。
     pub(super) fn cmd_skills(&mut self) {
         let list = self.skills.list();

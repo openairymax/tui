@@ -86,6 +86,8 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  /set-key    - 写入模型 API Key：/set-key <KEY> <VALUE>（写回 secrets.env，chmod 600）"
             .to_string(),
         "  /status     - 运行时状态总览（连接/版本/模型/用量/记忆/技能）".to_string(),
+        "  /theme      - 查看主题；/theme <dark|light|contrast> 即时切换（仅本进程）"
+            .to_string(),
         "  /skills     - 列出共享技能库（任务成功自动沉淀，与 CLI 同源）".to_string(),
         "  /memory     - 记忆统计面板（F4 等价）".to_string(),
         "  /clear      - 清空对话区".to_string(),

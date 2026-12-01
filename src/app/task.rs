@@ -313,6 +313,12 @@ impl App {
             return Ok(());
         }
 
+        // /theme：查看或切换主题档位（命令不发送给 LLM）
+        if lower == "/theme" || lower.starts_with("/theme ") {
+            self.cmd_theme(&input);
+            return Ok(());
+        }
+
         // ── 本地命令（不发送给 LLM，纯前端即时响应）──
         if lower == "/help" {
             self.active_panel = ActivePanel::Help;

@@ -459,6 +459,7 @@ impl App {
             "/help".into(),
             "/clear".into(),
             "/status".into(),
+            "/theme".into(),
             "/sessions".into(),
             "/new".into(),
             "/close".into(),

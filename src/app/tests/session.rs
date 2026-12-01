@@ -47,6 +47,24 @@ fn cmd_model_set_and_query() {
     assert_eq!(app.model, "deepseek-flash");
 }
 
+/// /theme 命令：切换即时生效；未知参数不改变当前档位（O-107）。
+#[test]
+fn cmd_theme_switch_and_query() {
+    use crate::style::ThemeMode;
+    let _h = crate::test_env::Home::new("cmd-theme");
+    let mut app = App::new("agents/main.agent.yaml");
+    let prev = ThemeMode::current();
+    app.cmd_theme("/theme light");
+    assert_eq!(ThemeMode::current(), ThemeMode::Light);
+    app.cmd_theme("/theme contrast");
+    assert_eq!(ThemeMode::current(), ThemeMode::Contrast);
+    app.cmd_theme("/theme nope");
+    assert_eq!(ThemeMode::current(), ThemeMode::Contrast);
+    app.cmd_theme("/theme");
+    assert_eq!(ThemeMode::current(), ThemeMode::Contrast);
+    prev.set();
+}
+
 /// --resume 会话恢复：记忆后端 user/assistant 记录还原到消息列表。
 #[test]
 fn resume_session_restores_history() {
