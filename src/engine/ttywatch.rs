@@ -48,19 +48,25 @@ pub(crate) fn spawn() {
     }
 }
 
-/// 主循环顶部的零开销快照：终端已挂断即真。非阻塞（timeout 0），
-/// 每次 syscall 约微秒级；非 Unix 平台恒为假。
+/// 对指定 fd 做一次零开销挂断快照（判据本体，`check()` 与用例共用）。
+/// 非阻塞（timeout 0），每次 syscall 约微秒级。
+#[cfg(unix)]
+fn check_fd(fd: libc::c_int) -> bool {
+    let mut fds = [libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    }];
+    // EINTR 等瞬态错误不算死：快照失败宁可保守放行。
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
+    n > 0 && (fds[0].revents & HANGUP) != 0
+}
+
+/// 主循环顶部的零开销快照：终端已挂断即真。非 Unix 平台恒为假。
 pub(crate) fn check() -> bool {
     #[cfg(unix)]
     {
-        let mut fds = [libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: 0,
-            revents: 0,
-        }];
-        // EINTR 等瞬态错误不算死：快照失败宁可保守放行。
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
-        n > 0 && (fds[0].revents & HANGUP) != 0
+        check_fd(libc::STDIN_FILENO)
     }
     #[cfg(not(unix))]
     {
@@ -117,7 +123,6 @@ fn die(cause: &'static str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::HANGUP;
-    use std::io::{self, IsTerminal};
 
     /// 判据常量恰好覆盖三个挂断位，且不含普通就绪位。
     #[cfg(unix)]
@@ -128,14 +133,20 @@ mod tests {
         assert_eq!(HANGUP & libc::POLLOUT as libc::c_short, 0);
     }
 
-    /// 测试进程（cargo）的 stdin 通常不是交互终端；此时快照必须放行
-    /// （不报死）——守望不得在健康会话里误杀。
+    /// 用管道读端构造「有效、非 TTY、且未挂断」的 stdin 形态：判据必须
+    /// 放行（不报死），守望不得在健康会话里误杀。不能直接拿进程 stdin
+    /// 断言——CI 的 fd 0 常被关闭，poll 会以 POLLNVAL 回报并判死，
+    /// 那是无效 fd 而非健康会话的形态。
+    #[cfg(unix)]
     #[test]
     fn check_is_lenient_without_interactive_stdin() {
-        if io::stdin().is_terminal() {
-            return; // 交互环境跑测试时无从构造挂断，跳过。
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe 创建失败");
+        assert!(!super::check_fd(fds[0]), "未挂断的管道 stdin 不得判死");
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
         }
-        assert!(!super::check(), "非挂断 stdin 不得判死");
     }
 
     /// 非 Unix 平台恒为假，不参与判死。
