@@ -195,6 +195,7 @@ impl App {
             ops_label: String::new(),
             board_cursor: 0,
             board_filter: String::new(),
+            board_selected: std::collections::HashSet::new(),
             events_cursor: 0,
             events_filter: String::new(),
             insert_queue: VecDeque::new(),

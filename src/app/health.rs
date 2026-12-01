@@ -230,7 +230,14 @@ impl App {
     pub(crate) fn fail_card(&mut self, e: &anyhow::Error) {
         let raw = e.to_string();
         self.add_log("ERROR", format!("LLM 调用失败：{raw}"));
-        let cause = self.err_agg.record_wire(None, &raw, self.clock_ms);
+        // 事件帧 fault 携带机制层稳定 reason 时优先按其归类；无载荷（旧引擎 /
+        // 传输层错误）才回落到关键词路径，避免文案漂移导致误判（§6.13 #2）。
+        let wire = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<RunFault>())
+            .map(|f| f.reason.as_str())
+            .filter(|r| !r.is_empty());
+        let cause = self.err_agg.record_wire(wire, &raw, self.clock_ms);
         let count = self
             .err_agg
             .entries()

@@ -7,7 +7,7 @@
 // + live agent roster from agent_d, refreshed on the Beat::Hall beat by
 // app.poll_hall().
 
-use crossterm::event::{KeyEvent, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
@@ -19,6 +19,7 @@ use ratatui::{
 use crate::app::App;
 use crate::client::{HallBoard, HallBoardEntry};
 use crate::engine::comp::table::{Column, Table};
+use crate::engine::comp::tree::{Node, Tree};
 use crate::engine::comp::{Act, Component, Input, Size, Width};
 use crate::engine::grid;
 use crate::engine::hit::Area;
@@ -181,6 +182,17 @@ fn filter_line(app: &App, entry_count: usize, agent_count: usize) -> Line<'stati
                 .fg(style::primary())
                 .add_modifier(Modifier::BOLD),
         ),
+        // 多选标记数：Space/Ctrl+A 生效后即时可见，避免"选了却不知道"。
+        Span::styled(
+            if app.board_selected.is_empty() {
+                String::new()
+            } else {
+                format!("  已选 {} 项", app.board_selected.len())
+            },
+            Style::default()
+                .fg(style::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             if app.connected {
                 "  ● ONLINE"
@@ -242,6 +254,8 @@ fn hint_line() -> Line<'static> {
     Line::from(vec![
         Span::styled("  ↑↓ 选择", Style::default().fg(style::faint())),
         Span::styled("  0-6 过滤", Style::default().fg(style::faint())),
+        Span::styled("  Space 标记", Style::default().fg(style::faint())),
+        Span::styled("  Ctrl+A 全选", Style::default().fg(style::faint())),
         Span::styled("  Enter 决策链", Style::default().fg(style::faint())),
         Span::styled("  Esc 返回", Style::default().fg(style::faint())),
     ])
@@ -277,6 +291,10 @@ fn visible(app: &App, board: &HallBoard) -> Vec<HallBoardEntry> {
     if !app.board_filter.is_empty() {
         rows.retain(|e| e.state == app.board_filter);
     }
+    // 与 table 的 `sort_by(1, true)` 同键（状态分组 rank 升序），先在此排序，
+    // 使 tree 组件的可见行序与表格渲染/鼠标命中完全一致（X3-14）；稳定排序
+    // 保持组内「最新在前」。表格随后再排一次为幂等。
+    rows.sort_by_key(|e| state_rank(state_of(e)));
     rows.into_iter()
         .take(MAX_BOARD_ROWS)
         .cloned()
@@ -291,13 +309,48 @@ fn apply(app: &mut App, table: &Table<HallBoardEntry>, act: Act) -> bool {
             app.board_cursor = table.selected();
             true
         }
-        // 多选动作由 tree 组件产生，看板无多选面，落到这里视为无操作。
+        // 多选动作只由 tree 组件产生（下方 `apply_multi` 消费），表格不产生
+        // Toggle，落到这里视为无操作。
         Act::Toggle(_) | Act::ToggleAll(_) => false,
         Act::None => false,
     }
 }
 
+/// 多选键：Space 切换当前行、Ctrl+A 全选/全不选。
+fn is_multi_key(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(' '))
+        || (matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+            && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+/// 以当前可见行为根构建平坦 tree（id = task_id），并把业务光标与已选集灌回
+/// 组件：tree 无跨帧状态，每次事件前按 App 快照重建（X3-14 面板接线）。
+fn board_tree(app: &App, rows: &[HallBoardEntry]) -> Tree {
+    let roots = rows
+        .iter()
+        .map(|e| Node::new(e.task_id as usize, e.workflow_name.clone()))
+        .collect();
+    let mut tree = Tree::new(roots);
+    tree.set_multi(true);
+    if !rows.is_empty() {
+        tree.set_cursor_index(app.board_cursor % rows.len());
+    }
+    tree.replace_selected(app.board_selected.iter().copied());
+    tree
+}
+
+/// 把 tree 的多选结果镜像回 App；返回是否消费了该事件。
+fn apply_multi(app: &mut App, tree: &Tree) -> bool {
+    let next: std::collections::HashSet<usize> = tree.selected_ids().iter().copied().collect();
+    if next == app.board_selected {
+        return false;
+    }
+    app.board_selected = next;
+    true
+}
+
 /// 键盘导航入口：↑↓/Home/End 由键位表转交，组件侧口径即渲染口径。
+/// Space/Ctrl+A 走 tree 组件的多选语义，其余导航键仍走 table。
 pub(crate) fn nav(app: &mut App, key: KeyEvent) -> bool {
     let Some(board) = app.hall_board.as_ref() else {
         return false;
@@ -305,6 +358,11 @@ pub(crate) fn nav(app: &mut App, key: KeyEvent) -> bool {
     let rows = visible(app, board);
     if rows.is_empty() {
         return false;
+    }
+    if is_multi_key(&key) {
+        let mut tree = board_tree(app, &rows);
+        tree.event(Input::Key(key));
+        return apply_multi(app, &tree);
     }
     let n = rows.len();
     let mut table = Table::new(columns());

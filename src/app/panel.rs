@@ -10,10 +10,12 @@ use crate::engine::memory::{MemoryEntry, MemorySnapshot};
 use super::*;
 
 impl App {
-    /// F6 看板状态过滤：空 = 全部；点按过滤后光标回零。
+    /// F6 看板状态过滤：空 = 全部；点按过滤后光标回零、多选集合清空
+    /// （过滤切换后旧标记可能落在不可见行，留着会误导「已选」计数）。
     pub fn board_set_filter(&mut self, filter: &str) {
         self.board_filter = filter.to_string();
         self.board_cursor = 0;
+        self.board_selected.clear();
     }
 
     /// F6 看板当前可见条目数（应用过滤后；与面板渲染同序：最新在前）。
@@ -68,14 +70,57 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// F6 看板已标记条目的 execution_id（与渲染同序，最多 MAX_BOARD_ROWS 条）。
+    /// 多选以 task_id 为键；此处把键映射回可回放的执行实例 id。
+    pub fn board_selected_execs(&self) -> Vec<String> {
+        let Some(board) = &self.hall_board else {
+            return Vec::new();
+        };
+        let mut visible: Vec<&HallBoardEntry> = if self.board_filter.is_empty() {
+            board.entries.iter().collect()
+        } else {
+            board
+                .entries
+                .iter()
+                .filter(|e| e.state == self.board_filter)
+                .collect()
+        };
+        visible.reverse(); // 与面板渲染一致：最新在前
+        visible.sort_by_key(|e| {
+            crate::panels::board::state_rank(if e.state.is_empty() {
+                "unknown"
+            } else {
+                &e.state
+            })
+        });
+        visible
+            .into_iter()
+            .take(crate::panels::board::MAX_BOARD_ROWS)
+            .filter(|e| self.board_selected.contains(&(e.task_id as usize)))
+            .map(|e| e.execution_id.clone())
+            .collect()
+    }
+
     /// F6 看板选中行 → 切回对话并回放该任务决策链（复用 /chain 逻辑）。
+    /// 多选非空时批量回放所有已标记条目（按渲染同序），否则回放光标行。
     pub fn board_view_selected(&mut self) {
-        let exec = self.board_selected_exec();
-        if exec.is_empty() {
+        let execs = if self.board_selected.is_empty() {
+            let one = self.board_selected_exec();
+            if one.is_empty() {
+                Vec::new()
+            } else {
+                vec![one]
+            }
+        } else {
+            self.board_selected_execs()
+        };
+        if execs.is_empty() {
             return;
         }
         self.active_panel = ActivePanel::Chat;
-        self.cmd_chain(&format!("/chain {}", exec));
+        for exec in execs {
+            self.cmd_chain(&format!("/chain {}", exec));
+        }
     }
 
     /// F7 事件流光标下移（循环）。上限与渲染窗口一致（只物化最新 256 条）。

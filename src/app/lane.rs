@@ -238,7 +238,11 @@ impl App {
                 lane_result(&v.to_string(), &t.final_text, &t.sid)
             }
             (None, Some(raw), _) => lane_result(raw, &t.final_text, &t.sid),
-            (None, None, Some(f)) => Err(anyhow!("{}", f.text)),
+            (None, None, Some(f)) => Err(RunFault {
+                reason: f.reason.clone(),
+                text: f.text.clone(),
+            }
+            .into()),
             (None, None, None) if snap.phase() == Phase::Closed => {
                 let mut v = json!({});
                 if !t.final_text.is_empty() {

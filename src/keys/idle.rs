@@ -302,8 +302,12 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         KeyCode::Char('a') | KeyCode::Char('A')
             if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
         {
-            // Ctrl+A：光标到输入开头
-            app.cursor_home();
+            // Ctrl+A：看板下全选/全不选（tree 多选，X3-14）；其余面板光标到输入开头
+            if app.active_panel == ActivePanel::Board {
+                crate::panels::board::nav(app, key);
+            } else {
+                app.cursor_home();
+            }
         }
         KeyCode::Char('e') | KeyCode::Char('E')
             if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
@@ -368,6 +372,10 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         KeyCode::Char(c) if app.active_panel == ActivePanel::Board => {
             // F6 看板：0=全部 · 1-6=状态过滤（completed/running/pending/scheduled/failed/canceled）
             match c {
+                // Space：切换当前行多选标记（交 tree 组件折算，X3-14）
+                ' ' => {
+                    crate::panels::board::nav(app, key);
+                }
                 '0' => app.board_set_filter(""),
                 '1' => app.board_set_filter("completed"),
                 '2' => app.board_set_filter("running"),
