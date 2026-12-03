@@ -357,17 +357,22 @@ mod tests {
         assert_eq!(r.response, "");
     }
 
-    /// 立即退出的子进程（后端先亡）：空闲期 poll_backend 必须判死、收割、
+    /// 握手后退出的子进程（后端先亡）：空闲期 poll_backend 必须判死、收割、
     /// 留原因并释放句柄——僵尸不得滞留，管道不得静默失效。
+    ///
+    /// 子进程必须先收下 hello 再退出：若直接 exit 0，`EventClient::start`
+    /// 写握手的时机与子进程退出竞争，EPIPE 会让测试在起客户端处就失败，
+    /// 测不到 poll_backend 的回收路径。读一行即退出与生产的「先握手、后
+    /// 断流」次序一致，回收断言才是确定性的。
     #[cfg(any(unix, windows))]
     fn quick_exit_spec() -> Spec {
         #[cfg(unix)]
         {
-            Spec::new("sh", &["-c", "exit 0"])
+            Spec::new("sh", &["-c", "read -r _; exit 0"])
         }
         #[cfg(windows)]
         {
-            Spec::new("cmd", &["/C", "exit 0"])
+            Spec::new("cmd", &["/C", "set /p _= & exit /b 0"])
         }
     }
 
