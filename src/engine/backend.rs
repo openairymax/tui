@@ -27,9 +27,8 @@
 // `Terminal::new(BufferedBackend::new(stdout))`，能力探测结论经
 // `SyncCaps::apply_sync` 落到同步开关上；原 `term::Bounded` 包装已删除，
 // 它按任意字节数截断会切断同步块。测量访问器（写次数、定位次数、失败
-// 计数、降级态）只供用例断言，故本模块允许它们在生产构建中未被读取。
-
-#![allow(dead_code)] // 测量访问器仅测试读取
+// 计数、降级态）只供用例断言，已全部标注 `#[cfg(test)]`，生产构建中
+// 不编译，故模块级不留 `allow(dead_code)`。
 
 use std::io::{self, Write};
 
