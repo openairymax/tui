@@ -18,8 +18,6 @@
 // 分支；退役 = 删开关、删旧路径、删本模块登记项，三处同一提交完成。
 // 此四段合起来保证「功能可大规模拔插而不影响核心」。
 
-#![allow(dead_code)]
-
 pub(crate) mod gate;
 pub(crate) mod metrics;
 pub(crate) mod tpl;

@@ -97,6 +97,10 @@ impl Metrics {
     }
 
     /// 计数加一并记录本次观测值；非法名与槽满同 bump 口径。
+    ///
+    /// X8/X9 消费面尚未接线，当前仅单测与 gate 计数使用（生产走自由函数
+    /// `bump`）。按台账口径逐项标注，不放大到模块级 allow。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn observe(&mut self, name: &str, value: u64) {
         self.bump(name);
         if let Some(at) = self.locate(name) {
@@ -105,11 +109,13 @@ impl Metrics {
     }
 
     /// 累计次数；未登记返回 0。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn count(&self, name: &str) -> u64 {
         self.locate(name).map_or(0, |at| self.slots[at].count)
     }
 
     /// 最近一次观测值；未登记或从未 observe 返回 None。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn last(&self, name: &str) -> Option<u64> {
         self.locate(name)
             .filter(|&at| self.slots[at].last != 0)
@@ -117,6 +123,7 @@ impl Metrics {
     }
 
     /// 被丢弃的登记请求总数（非法名 + 槽满）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -144,23 +151,43 @@ pub(crate) fn bump(name: &str) {
 }
 
 /// 全局记录面：计数加一并记录最近一次观测值。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn observe(name: &str, value: u64) {
     GLOBAL.with(|m| m.borrow_mut().observe(name, value));
 }
 
 /// 全局记录面读取：累计次数；未登记返回 0。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn count(name: &str) -> u64 {
     GLOBAL.with(|m| m.borrow().count(name))
 }
 
 /// 全局记录面读取：最近一次观测值；从未 observe 返回 None。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn last(name: &str) -> Option<u64> {
     GLOBAL.with(|m| m.borrow().last(name))
 }
 
 /// 全局记录面读取：被丢弃的登记请求总数（非法名 + 槽满）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dropped() -> u64 {
     GLOBAL.with(|m| m.borrow().dropped())
+}
+
+/// 生产出口：把已登记指标逐条写入日志（关机时调用一次）。
+///
+/// 消费侧不常驻轮询：TUI 退出前落一条汇总即可让指标可观测，同时保持
+/// 记录面零堆增长（直接借读槽位，不构造中间集合）。
+pub(crate) fn dump() {
+    GLOBAL.with(|m| {
+        let m = m.borrow();
+        if m.dropped != 0 {
+            log::info!("tui metrics: dropped={}", m.dropped);
+        }
+        for slot in m.slots.iter().filter(|slot| slot.len != 0) {
+            log::info!("tui metrics: {} count={} last={}", slot.label(), slot.count, slot.last);
+        }
+    });
 }
 
 #[cfg(test)]

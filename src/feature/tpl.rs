@@ -12,6 +12,12 @@
 //
 // 输出固定三个 `##` 小节、每个字段一行，便于逐行 diff 与 grep；退役段
 // 强制写清「开关 + 旧路径 + 登记项同一提交删除」，防止开关长期滞留。
+//
+// 本模块是 X9-01b 的登记闸门脚手架：生产构建暂无调用点，行为由单测完整
+// 覆盖（`example_matches_template` 等）。按台账口径只对本文件加
+// `cfg_attr(not(test), allow(dead_code))`，不用覆盖整个 feature 的模块级
+// allow，确保其它模块新增死代码仍会被 dead_code 门禁看见。
+#![cfg_attr(not(test), allow(dead_code))]
 
 use super::gate;
 

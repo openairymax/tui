@@ -2,7 +2,7 @@
 
 # Airymax TUI
 
-[![Version](https://img.shields.io/badge/version-0.1.20-5a6b7e)](https://atomgit.com/openairymax/tui)
+[![Version](https://img.shields.io/badge/version-0.1.21-5a6b7e)](https://atomgit.com/openairymax/tui)
 [![License](https://img.shields.io/badge/license-AGPL--3.0+Apache--2.0-4a90d9)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 
@@ -22,11 +22,11 @@
 
 ## 运行时通信
 
-TUI 经 Gateway 与运行时通信：常规请求走 HTTP（JSON-RPC 2.0），对话执行轮经 `agent.run_stream` SSE 事件流接收事件帧（token 打字机 / 工具调用 / 思考链 / 结构化错误）。传输与帧解码统一交由 `agentrt-rs` 协议客户端（`agentrt_rs::run_stream`）承担；协议常量由唯一 C 头 `airy_run_stream.h` 生成，此处不书写任何协议字面量。`src/client.rs` 只保留 UI 语义转译层。
+TUI 经 Gateway 与运行时通信：常规请求走 HTTP（JSON-RPC 2.0），对话执行轮经 `agent.run_stream` SSE 事件流接收事件帧（token 打字机 / 工具调用 / 思考链 / 结构化错误）。传输与帧解码统一交由 `agentrt-rs` 协议客户端（`agentrt_rs::run_stream`）承担；协议常量由唯一 C 头 `airy_run_stream.h` 生成，此处不书写任何协议字面量。`src/client/` 只保留 UI 语义转译层。
 
 ```
 agentrt-tui
-   └── src/client.rs — gateway 客户端（UI 语义转译层）
+   └── src/client/ — gateway 客户端（UI 语义转译层）
        ├── agentrt-rs → HTTP / SSE 协议客户端（run_stream 事件帧）
        ├── chat    → 对话 / 任务提交（run_stream 事件流）
        ├── memory  → 记忆面板（gateway 事件订阅）
@@ -40,7 +40,7 @@ agentrt-tui
 tui/
 ├── src/
 │   ├── main.rs              # 入口与终端初始化 / 清理
-│   ├── client.rs            # Gateway 客户端（基于 agentrt-rs 的 UI 语义转译）
+│   ├── client/              # Gateway 客户端（基于 agentrt-rs 的 UI 语义转译：mod/event/types）
 │   ├── ui.rs                # 主渲染与统一布局
 │   ├── theme.rs             # 设计令牌：语义色 token + TrueColor / 256 / 16 三档色深
 │   ├── gccp.rs              # 任务事实 / 流程确认对话框
@@ -136,7 +136,7 @@ cargo build --release
 cargo install --path .
 ```
 
-**环境要求：** Rust edition 2021（stable 工具链）。`agentrt-rs`（共享协议客户端；协议常量由 C 头 `airy_run_stream.h` 生成）。运行时依赖：`ratatui` 0.28 + `crossterm` 0.28（TUI 框架）、`reqwest` 0.12（HTTP，rustls）、`tokio` 1 + `futures`（异步与流式）、`serde` / `serde_json`（序列化）、`clap` 4.5（参数解析）、`thiserror` / `anyhow`（错误）、`log` / `env_logger`（日志）、`chrono`、`unicode-width`。
+**环境要求：** Rust edition 2021（stable 工具链）。`agentrt-rs`（共享协议客户端；协议常量由 C 头 `airy_run_stream.h` 生成，HTTP/SSE 传输由该客户端封装）。运行时依赖：`ratatui` 0.28 + `crossterm` 0.28（TUI 框架）、`tokio` 1 + `futures`（异步与流式）、`serde` / `serde_json`（序列化）、`clap` 4.5（参数解析）、`thiserror` / `anyhow`（错误）、`log` / `env_logger`（日志）、`chrono`、`unicode-width`。
 
 ## 使用说明
 

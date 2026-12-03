@@ -123,12 +123,6 @@ impl<W: Write> BufferedBackend<W> {
         self.sync = on;
     }
 
-    /// 当前是否包裹同步块（仅用例断言，生产构建不编译）。
-    #[cfg(test)]
-    pub(crate) fn sync_enabled(&self) -> bool {
-        self.sync
-    }
-
     /// 连续写失败次数（仅用例断言，生产构建不编译）。
     #[cfg(test)]
     pub(crate) fn fail_count(&self) -> u8 {
@@ -151,12 +145,6 @@ impl<W: Write> BufferedBackend<W> {
     #[cfg(test)]
     pub(crate) fn frame_bytes(&self) -> &[u8] {
         &self.out
-    }
-
-    /// 取走当前帧字节（仅用例断言，生产写出走 `flush`）。
-    #[cfg(test)]
-    pub(crate) fn take_frame(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.out)
     }
 
     /// `flush()` 累计写次数（仅用例断言，生产构建不编译）。

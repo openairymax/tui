@@ -50,6 +50,9 @@ fn env_key(name: &str) -> Option<String> {
 }
 
 /// 登记键回显（供五件套模板使用）；名非法时为空串。
+///
+/// 消费方是 `feature::tpl` 的登记闸门脚手架，生产构建暂无调用点。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn env_key_of(name: &str) -> String {
     env_key(name).unwrap_or_default()
 }

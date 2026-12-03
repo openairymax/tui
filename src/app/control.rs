@@ -723,6 +723,8 @@ impl App {
         if self.connected {
             self.add_message(MessageRole::System, "Shutting down...".to_string());
         }
+        // 指标生产出口：退出前把实验开关/门禁计数落到日志，便于事后审计。
+        crate::feature::metrics::dump();
         Ok(())
     }
 
