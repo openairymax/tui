@@ -21,11 +21,18 @@ const PREFIX: &str = "AIRY_TUI_EXP_";
 const NAME_MAX: usize = 32;
 
 /// 开关是否放行；名非法或变量缺失时返回 false（fail-closed）。
+///
+/// 每次评估写入全局指标面（0.1.21 O-84R 接线）：实验名计数总评估次数，
+/// gate_pass / gate_block 两个固定聚合名记录放行与拦截。last 字段语义
+/// 为非零幅值（0 = 未观测哨兵），不适合存 0/1 决策，故决策走计数。
 pub(crate) fn enabled(name: &str) -> bool {
-    match env_key(name) {
+    let on = match env_key(name) {
         Some(key) => truthy(std::env::var_os(key).as_deref()),
         None => false,
-    }
+    };
+    crate::feature::metrics::bump(name);
+    crate::feature::metrics::bump(if on { "gate_pass" } else { "gate_block" });
+    on
 }
 
 /// 开关名是否合法：非空、不超长、仅 [a-z0-9_]。
@@ -97,5 +104,19 @@ mod tests {
         }
         assert!(env_key("ok_9").is_some());
         assert_eq!(env_key("ok_9").as_deref(), Some("AIRY_TUI_EXP_OK_9"));
+    }
+
+    #[test]
+    fn evaluations_are_recorded_into_metrics() {
+        let _guard = lock_env();
+        let key = env_key("x9_metered").expect("测试名必须合法");
+        std::env::set_var(&key, "1");
+        assert!(enabled("x9_metered"));
+        std::env::remove_var(&key);
+        assert!(!enabled("x9_metered"));
+
+        assert_eq!(crate::feature::metrics::count("x9_metered"), 2);
+        assert_eq!(crate::feature::metrics::count("gate_pass"), 1);
+        assert_eq!(crate::feature::metrics::count("gate_block"), 1);
     }
 }

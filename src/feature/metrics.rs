@@ -12,6 +12,8 @@
 // 名字规则与 feature::gate 对齐（[a-z0-9_]，≤ NAME_MAX）；非法名不登记，
 // 计入 dropped，与槽满同口径，调用方可用 dropped() 观察丢失量。
 
+use std::cell::RefCell;
+
 /// 槽位上限：X 面全部实验共用，24 项足够覆盖当前登记面。
 const SLOTS: usize = 24;
 
@@ -128,6 +130,39 @@ impl Metrics {
     }
 }
 
+thread_local! {
+    /// 全局记录面（0.1.21 O-84R 接线）：此前 Metrics 只有单测构造、零生产
+    /// 写入（X9-01b 评审卡挂账）。gate 评估等生产路径经这里的自由函数写入，
+    /// 消费侧（X8 帧指标 / X9 体验门）按名读取。有界语义与实例一致：
+    /// 固定槽位、栈上名字，绝不因记录而堆增长。
+    static GLOBAL: RefCell<Metrics> = RefCell::new(Metrics::new());
+}
+
+/// 全局记录面：计数加一。
+pub(crate) fn bump(name: &str) {
+    GLOBAL.with(|m| m.borrow_mut().bump(name));
+}
+
+/// 全局记录面：计数加一并记录最近一次观测值。
+pub(crate) fn observe(name: &str, value: u64) {
+    GLOBAL.with(|m| m.borrow_mut().observe(name, value));
+}
+
+/// 全局记录面读取：累计次数；未登记返回 0。
+pub(crate) fn count(name: &str) -> u64 {
+    GLOBAL.with(|m| m.borrow().count(name))
+}
+
+/// 全局记录面读取：最近一次观测值；从未 observe 返回 None。
+pub(crate) fn last(name: &str) -> Option<u64> {
+    GLOBAL.with(|m| m.borrow().last(name))
+}
+
+/// 全局记录面读取：被丢弃的登记请求总数（非法名 + 槽满）。
+pub(crate) fn dropped() -> u64 {
+    GLOBAL.with(|m| m.borrow().dropped())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +210,18 @@ mod tests {
         }
         assert_eq!(m.dropped(), 4);
         assert_eq!(m.count(""), 0);
+    }
+
+    #[test]
+    fn global_surface_records_and_reads() {
+        bump("global_probe");
+        bump("global_probe");
+        observe("global_probe", 7);
+        /* observe 内部含一次 bump：2 次 bump + 1 次 observe = 3 */
+        assert_eq!(count("global_probe"), 3);
+        assert_eq!(last("global_probe"), Some(7));
+        assert_eq!(count("global_absent"), 0);
+        assert_eq!(last("global_absent"), None);
+        assert_eq!(dropped(), 0);
     }
 }
