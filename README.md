@@ -136,7 +136,7 @@ Or install it into your cargo bin path:
 cargo install --path .
 ```
 
-**Requirements:** Rust edition 2021 (stable toolchain). `agentrt-rs` (shared protocol client; wire constants generated from the C header `airy_run_stream.h`). Runtime dependencies: `ratatui` 0.28 + `crossterm` 0.28 (TUI framework), `reqwest` 0.12 (HTTP, rustls), `tokio` 1 + `tokio-stream` + `futures` (async + streaming), `serde` / `serde_json` (serialization), `clap` 4.5 (argument parsing), `thiserror` / `anyhow` (errors), `log` / `env_logger` (logging), `chrono`, `unicode-width`.
+**Requirements:** Rust edition 2021 (stable toolchain). `agentrt-rs` (shared protocol client; wire constants generated from the C header `airy_run_stream.h`). Runtime dependencies: `ratatui` 0.28 + `crossterm` 0.28 (TUI framework), `reqwest` 0.12 (HTTP, rustls), `tokio` 1 + `futures` (async + streaming), `serde` / `serde_json` (serialization), `clap` 4.5 (argument parsing), `thiserror` / `anyhow` (errors), `log` / `env_logger` (logging), `chrono`, `unicode-width`.
 
 ## Usage
 

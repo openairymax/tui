@@ -112,11 +112,6 @@ impl Tree {
         self.flatten().get(self.cursor).map(|r| r.node.id)
     }
 
-    /// 当前光标所在的可见行下标（0 基）；空树恒为 0。
-    pub(crate) fn cursor_index(&self) -> usize {
-        self.cursor
-    }
-
     /// 直接设置光标下标（越界夹取到末行）。供上层在每次事件前把业务光标
     /// 灌回组件——组件不持有跨帧会话，状态由调用方持久化（X3-14 面板接线）。
     pub(crate) fn set_cursor_index(&mut self, idx: usize) {

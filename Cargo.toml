@@ -52,7 +52,6 @@ env_logger = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 
 # Channel for async communication
-tokio-stream = "0.1"
 futures = "0.3"
 
 # Terminal size detection

@@ -136,7 +136,7 @@ cargo build --release
 cargo install --path .
 ```
 
-**环境要求：** Rust edition 2021（stable 工具链）。`agentrt-rs`（共享协议客户端；协议常量由 C 头 `airy_run_stream.h` 生成）。运行时依赖：`ratatui` 0.28 + `crossterm` 0.28（TUI 框架）、`reqwest` 0.12（HTTP，rustls）、`tokio` 1 + `tokio-stream` + `futures`（异步与流式）、`serde` / `serde_json`（序列化）、`clap` 4.5（参数解析）、`thiserror` / `anyhow`（错误）、`log` / `env_logger`（日志）、`chrono`、`unicode-width`。
+**环境要求：** Rust edition 2021（stable 工具链）。`agentrt-rs`（共享协议客户端；协议常量由 C 头 `airy_run_stream.h` 生成）。运行时依赖：`ratatui` 0.28 + `crossterm` 0.28（TUI 框架）、`reqwest` 0.12（HTTP，rustls）、`tokio` 1 + `futures`（异步与流式）、`serde` / `serde_json`（序列化）、`clap` 4.5（参数解析）、`thiserror` / `anyhow`（错误）、`log` / `env_logger`（日志）、`chrono`、`unicode-width`。
 
 ## 使用说明
 
