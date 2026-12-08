@@ -22,9 +22,8 @@ fn app_mem() -> App {
 }
 
 fn seed(a: &mut App, conv: &str, turns: &[(&str, &str)]) {
-    a.memory.set_conversation(conv);
     for (role, text) in turns {
-        a.memory.push(role, text, "chat").expect("push");
+        a.memory.seed(role, text, "chat", Some(conv));
     }
 }
 

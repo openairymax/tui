@@ -65,8 +65,9 @@ impl App {
         } else {
             Some(self.model.clone())
         };
-        // 客户端预分配会话 ID：Ctrl+X 中止时凭此调用 gateway task.cancel
-        let session_id = self.new_session_id();
+        // 会话 ID 取当前 tab 的会话标识：run 侧按同一值落库（D-14），
+        // Ctrl+X 中止时凭此调用 gateway task.cancel
+        let session_id = self.ensure_conv();
         let sid_for_task = session_id.clone();
         let prompt_len = prompt.len();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -125,7 +126,7 @@ impl App {
         } else {
             Some(self.model.clone())
         };
-        let session_id = self.new_session_id();
+        let session_id = self.ensure_conv();
         // prompt：末条 user 消息文本（chat_round 构造的增强 prompt）；
         // 续跑时不带历史，prompt 为空，上下文全部来自令牌
         let prompt = messages
@@ -277,7 +278,7 @@ impl App {
         } else {
             Some(self.model.clone())
         };
-        let session_id = self.new_session_id();
+        let session_id = self.ensure_conv();
         let sid_for_task = session_id.clone();
         let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (tool_tx, tool_rx) = tokio::sync::mpsc::unbounded_channel::<String>();

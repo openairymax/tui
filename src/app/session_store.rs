@@ -45,13 +45,15 @@ struct TabDto {
 }
 
 /// 生成会话标识：毫秒时间 + 进程内序号。非密码学用途，只求跨进程唯一。
+/// 该值与 run 请求的 session_id 同源：agent_d 按此归属落库，重启后按
+/// conv 还原会话（D-14），故沿用 gateway 认的 `sess_` 前缀。
 pub(super) fn new_conv() -> String {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let n = CONV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("conv_{:012x}{:04x}", now_ms & 0xFFFF_FFFF_FFFF, n & 0xFFFF)
+    format!("sess_{:012x}{:04x}", now_ms & 0xFFFF_FFFF_FFFF, n & 0xFFFF)
 }
 
 /// 按 tab 顺序重建消息队列（id 由 msg_seq 单调重分配，落盘不存 id）。
@@ -95,6 +97,7 @@ fn group_by_conv(recent: Vec<MemoryRecord>) -> Vec<(String, Vec<MemoryRecord>)> 
 
 impl App {
     /// 当前会话标识（空布局懒生成；生成即落盘，崩溃也不丢归属）。
+    /// 同一值既作 run 请求的 session_id，也作落库记录 metadata.conv。
     pub(crate) fn ensure_conv(&mut self) -> String {
         let i = self.current_tab_index();
         let need = self
@@ -302,7 +305,7 @@ mod tests {
         let a = new_conv();
         let b = new_conv();
         assert_ne!(a, b);
-        assert!(a.starts_with("conv_"));
+        assert!(a.starts_with("sess_"));
     }
 
     #[test]
