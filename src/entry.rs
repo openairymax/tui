@@ -412,8 +412,9 @@ async fn run_app<B: Backend>(
 
     // 0.1.18 B11（V11.1）：鼠标捕获终端序列的唯一执行点。Ctrl+M 只翻转
     // app.mouse_capture 状态，循环头检测到与当前终端态不一致时才发送
-    // Enable/DisableMouseCapture——状态与序列不散落（SSoT）。
-    let mut mouse_on = app.mouse_capture;
+    // Enable/DisableMouseCapture——状态与序列不散落（SSoT）。终端起点恒为
+    // 未捕获：首轮按 app 期望值（默认捕获）下发 Enable，退出必走 Disable。
+    let mut mouse_on = false;
 
     loop {
         let now_ms = base.elapsed().as_millis() as u64;

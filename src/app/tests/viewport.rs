@@ -82,17 +82,17 @@ fn b11_wheel_lines_follows_modifiers() {
     assert_eq!(app.wheel_lines(true, true), 1, "Ctrl 优先细粒度");
 }
 
-/// B11（0.1.18）V11.1：鼠标捕获默认关（保终端原生文本选择）；Ctrl+M
-/// 翻转状态，run_app 循环头据差分发送终端序列。
+/// B11（0.1.18）V11.1/W3：鼠标捕获默认开（滚轮即滚动）；Ctrl+M 翻转
+/// 状态，run_app 循环头据差分发送终端序列。
 #[test]
 fn b11_toggle_mouse_capture_flips_state() {
     let _h = crate::test_env::Home::new("b11-mouse-toggle");
     let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
     let mut app = App::new("agents/main.agent.yaml", gw);
-    assert!(!app.mouse_capture, "默认关");
-    assert!(app.toggle_mouse_capture());
-    assert!(app.mouse_capture);
+    assert!(app.mouse_capture, "默认开");
     assert!(!app.toggle_mouse_capture());
+    assert!(!app.mouse_capture);
+    assert!(app.toggle_mouse_capture());
 }
 
 /// B11（0.1.18）Alt+F 焦点视图：快照最近一条回复进入全屏只读视图；

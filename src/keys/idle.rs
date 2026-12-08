@@ -345,7 +345,7 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         {
             app.open_selfhost();
         }
-        // Ctrl+M：鼠标滚轮捕获会话级开关（0.1.18 B11，默认关；
+        // Ctrl+M：鼠标滚轮捕获会话级开关（0.1.18 B11，默认开；
         // 终端序列由 run_app 循环头的唯一执行点发送）
         KeyCode::Char('m') | KeyCode::Char('M')
             if key.modifiers.contains(event::KeyModifiers::CONTROL) =>

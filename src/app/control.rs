@@ -438,8 +438,8 @@ impl App {
     }
 
     /// 鼠标滚轮捕获会话级切换（Ctrl+M）：返回切换后的状态，调用方据此
-    /// 执行 Enable/DisableMouseCapture 终端序列。默认关（不牺牲终端
-    /// 原生文本选择，V11.1）。
+    /// 执行 Enable/DisableMouseCapture 终端序列。默认开（滚轮滚动对话，
+    /// W3）；关闭后保留终端原生文本选择（V11.1）。
     pub fn toggle_mouse_capture(&mut self) -> bool {
         self.mouse_capture = !self.mouse_capture;
         self.mouse_capture

@@ -37,13 +37,13 @@ fn wheel_modifiers_change_granularity() {
     assert_eq!(fx.app.wheel_lines(false, false), 3);
 }
 
-/// §6.3 #2：默认不捕获鼠标，保留终端原生文本选择能力。
+/// §6.3 #2：默认捕获鼠标（滚轮即滚动）；关闭后保留终端原生文本选择。
 #[test]
-fn mouse_capture_defaults_off() {
+fn mouse_capture_defaults_on() {
     let mut fx = Fixture::new("scroll-mouse");
-    assert!(!fx.app.mouse_capture);
-    assert!(fx.app.toggle_mouse_capture());
+    assert!(fx.app.mouse_capture);
     assert!(!fx.app.toggle_mouse_capture());
+    assert!(fx.app.toggle_mouse_capture());
 }
 
 /// §6.3 #2：滚轮滚动与翻页键结果一致（同一控制面）。

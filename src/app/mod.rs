@@ -103,9 +103,9 @@ pub struct App {
     last_total: usize,
     /// 上次观测的对话正文宽度：宽度变化即重排，净差值不可信。
     last_width: u16,
-    /// 鼠标滚轮捕获开关（0.1.18 B11/W14）：默认关（不牺牲终端原生文本
-    /// 选择）；Ctrl+M 会话级切换。开启后滚轮滚动对话（Shift 加速 /
-    /// Ctrl 细粒度），关闭即还原捕获（V11.1）。
+    /// 鼠标滚轮捕获开关（0.1.18 B11/W14，W3）：默认开（滚轮即滚动对话，
+    /// Shift 加速 / Ctrl 细粒度）；Ctrl+M 会话级切换，关闭后保留终端原生
+    /// 文本选择（V11.1）。
     pub mouse_capture: bool,
     /// 焦点视图消息快照（0.1.18 B11/W14）：Alt+F 打开时取最近一条回复
     /// 克隆，渲染与滚动均基于快照，不受后续消息影响；Esc 退出即弃。
@@ -425,7 +425,7 @@ impl App {
             follow_at_ms: 0,
             last_total: 0,
             last_width: 0,
-            mouse_capture: false,
+            mouse_capture: true,
             focus_msg: None,
             focus_scroll: 0,
             focus_scroll_max: 0,
