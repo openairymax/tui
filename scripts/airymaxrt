@@ -44,7 +44,13 @@ if [ -n "${AIRY_HOME:-}" ] && [ ! -d "${AIRY_HOME}" ]; then
     printf '\033[1;33m[WARN]\033[0m AIRY_HOME=%s 不存在（疑似终端残留环境变量），已忽略并回退统一路径\n' "$AIRY_HOME" >&2
     AIRY_HOME=""
 fi
-AIRY_HOME="${AIRY_HOME:-$HOME/.airymaxrt}"
+if [ -z "${AIRY_HOME:-}" ]; then
+    if [ -z "${HOME:-}" ]; then
+        printf '\033[1;31m[ERROR]\033[0m HOME 未设置且无 AIRY_HOME：无法确定安装根。请在 cron/systemd/精简容器中显式设置 HOME 或 AIRY_HOME。\n' >&2
+        exit 1
+    fi
+    AIRY_HOME="$HOME/.airymaxrt"
+fi
 export AIRY_HOME
 # §12.12 唯一事实源：安装/更新面只读 release 附件（releases/download），
 # 禁止经由仓库 API 直读分支文件作为第二事实源。
@@ -71,6 +77,10 @@ _pget() { printf '%s' "$_PJ" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
 LOG_DIR="$(_pget log)"
 RUNTIME_DIR="$(_pget run)"
 AIRY_CFG_DIR="$(_pget config)"
+# AIRY_RUNTIME_DIR 显式设置时拥有最高优先级（与 platform_paths.c 一致）：
+# paths --json 的 run 由 AIRY_HOME 派生，若直接采用会让用户/CI 指定的
+# 运行目录失效——客户端读不到 gateway.port 而误判离线，甚至双起网关。
+[ -n "${AIRY_RUNTIME_DIR:-}" ] && RUNTIME_DIR="$AIRY_RUNTIME_DIR"
 LOG_DIR="${LOG_DIR:-$AIRY_HOME/data/agentrt/logs}"
 RUNTIME_DIR="${RUNTIME_DIR:-${AIRY_RUNTIME_DIR:-$AIRY_HOME/run}}"
 AIRY_CFG_DIR="${AIRY_CFG_DIR:-$AIRY_HOME/config}"
@@ -87,7 +97,13 @@ if [ -f "${AIRY_MODEL_CONFIG:-$AIRY_CFG_DIR/model.yaml}" ]; then
 else
     MODEL_CONFIG="${AIRY_MODEL_CONFIG:-$AIRYRT_HOME/ecosystem/manager/model/model.yaml}"
 fi
-AGENT_FILE="${AIRY_AGENT_FILE:-agents/main.agent.yaml}"
+# S-P0-01：agent 定义不设 cwd 相对的默认值。显式给了 AIRY_AGENT_FILE 就原样
+# 下发（TUI/daemon 各有解析与失败语义）；未给时优先安装态的 main 定义，
+# 不存在则不导出——由 gateway 用内置默认 spec，避免幽灵路径直接阻断启动。
+AGENT_FILE="${AIRY_AGENT_FILE:-}"
+if [ -z "$AGENT_FILE" ] && [ -f "${AIRY_HOME}/agents/main.agent.yaml" ]; then
+    AGENT_FILE="${AIRY_HOME}/agents/main.agent.yaml"
+fi
 
 LOG_FILE="$LOG_DIR/airymaxrt.log"
 AIRYRT_LOG_LEVEL="${AIRYRT_LOG_LEVEL:-info}"
@@ -121,19 +137,33 @@ log() {
     printf '%s\n' "$line" >>"$LOG_FILE"
 }
 
-path_rc_file() {
+path_rc_files() {
+    # HOME 缺失（systemd/cron）时没有用户级 rc 可写，直接返回空表。
+    [ -n "${HOME:-}" ] || return 0
     case "$(basename "${SHELL:-/bin/sh}")" in
         zsh) echo "$HOME/.zshrc" ;;
         fish) echo "$HOME/.config/fish/config.fish" ;;
         sh|dash|ash) echo "$HOME/.profile" ;;
-        *) echo "$HOME/.bashrc" ;;
+        *)
+            echo "$HOME/.bashrc"
+            # P1-2：bash 登录 shell / ssh 登录只读 ~/.bash_profile（存在时
+            # 它自己不一定 source .bashrc），只写 .bashrc 会出现「新终端
+            # 仍然 command not found」。两处都写，已含引导行的自动跳过。
+            if [ -f "$HOME/.bash_profile" ]; then
+                echo "$HOME/.bash_profile"
+            fi
+            ;;
     esac
 }
 path_self_heal() {
     [ -f "$AIRY_HOME/config/install.env" ] || return 0
     local _binl _bind
     _binl="$(sed -n 's/^AIRY_BIN_LINK=//p' "$AIRY_HOME/config/install.env" 2>/dev/null | head -1)"
-    _binl="${_binl:-$HOME/.local/bin/airymaxrt}"
+    if [ -z "$_binl" ] && [ -n "${HOME:-}" ]; then
+        _binl="$HOME/.local/bin/airymaxrt"
+    fi
+    # 无 install.env 的 AIRY_BIN_LINK 且无 HOME：没有可自愈的目标路径。
+    [ -n "$_binl" ] || return 0
     _bind="${_binl%/airymaxrt}"
     local _in_path=0 _p _seg
     _p="$PATH"
@@ -143,21 +173,33 @@ path_self_heal() {
         if [ "$_seg" = "$_p" ]; then _p=""; else _p="${_p#*:}"; fi
     done
     [ "$_in_path" = "1" ] && return 0
-    local _rc _line
-    _rc="$(path_rc_file)"
-    if grep -q '# >>> AgentRT PATH bootstrap <<<' "$_rc" 2>/dev/null; then
-        log debug "PATH 自愈: $_rc 已含引导行，跳过"
-        return 0
-    fi
-    if [ "$(basename "$_rc")" = "config.fish" ]; then
-        _line="set -gx PATH \"${_bind}\" \$PATH"
-    else
-        _line="export PATH=\"${_bind}:\$PATH\""
-    fi
-    if printf '\n# >>> AgentRT PATH bootstrap <<<\n%s\n# <<< AgentRT PATH bootstrap <<<\n' "$_line" >> "$_rc" 2>/dev/null; then
-        log warn "PATH 自愈: 已自动将 ${_bind} 追加到 ${_rc}（新开终端生效，或 source \"$_rc\"）"
-    else
-        log warn "PATH 自愈: 无法写入 ${_rc}——手动执行: echo '${_line}' >> \"$_rc\" && source \"$_rc\""
+    local _rc _line _rcs _n=0
+    # P1-2：登录 shell 与交互 shell 读的 rc 不同（bash 登录读 .bash_profile），
+    # 逐个补写；已含引导行的跳过，避免同一目录被多文件重复追加。
+    _rcs="$(path_rc_files)"
+    while IFS= read -r _rc; do
+        [ -n "$_rc" ] || continue
+        if grep -q '# >>> AgentRT PATH bootstrap <<<' "$_rc" 2>/dev/null; then
+            log debug "PATH 自愈: $_rc 已含引导行，跳过"
+            _n=$((_n + 1))
+            continue
+        fi
+        if [ "$(basename "$_rc")" = "config.fish" ]; then
+            _line="set -gx PATH \"${_bind}\" \$PATH"
+        else
+            _line="export PATH=\"${_bind}:\$PATH\""
+        fi
+        if printf '\n# >>> AgentRT PATH bootstrap <<<\n%s\n# <<< AgentRT PATH bootstrap <<<\n' "$_line" >> "$_rc" 2>/dev/null; then
+            log warn "PATH 自愈: 已自动将 ${_bind} 追加到 ${_rc}（新开终端生效，或 source \"$_rc\"）"
+            _n=$((_n + 1))
+        else
+            log warn "PATH 自愈: 无法写入 ${_rc}——手动执行: echo '${_line}' >> \"$_rc\" && source \"$_rc\""
+        fi
+    done <<EOF
+${_rcs}
+EOF
+    if [ "$_n" = "0" ]; then
+        log warn "PATH 自愈: 未找到可写的 shell 配置文件——手动将 ${_bind} 加入 PATH"
     fi
 }
 
@@ -347,10 +389,10 @@ log debug "==== airymaxrt 启动 ===="
 log debug "配置: AIRYRT_HOME=$AIRYRT_HOME AIRY_HOME=$AIRY_HOME RUNTIME_DIR=$RUNTIME_DIR"
 log debug "配置: GATEWAY_URL=$GATEWAY_URL MODEL_CONFIG=$MODEL_CONFIG AGENT_FILE=$AGENT_FILE"
 
-case ":${LD_LIBRARY_PATH:-}:" in
-    *":$AIRY_HOME/lib:"*) ;;
-    *) export LD_LIBRARY_PATH="$AIRY_HOME/lib:${LD_LIBRARY_PATH:-}" ;;
-esac
+# 自包含库由 daemon 的 RPATH=$ORIGIN/../lib 解析，不再向本进程导出
+# LD_LIBRARY_PATH：该变量会被 python3/curl 等全部子进程继承，令其加载包内
+# 为旧发行版采集的 libsqlite3/libssl/libcurl，造成 ABI 冲突（0.1.21 实机：
+# python SDK 导入失败、agent 不执行）。宿主搜索路径保持系统默认。
 
 syscurl() {
     local ldp="" p
@@ -497,6 +539,23 @@ wait_for_health() {
     done
     log debug "健康检查超时: $url"
     return 1
+}
+
+# run/gateway.port 由 gateway_d 绑定成功后发布，描述「当前运行栈的真实端口」。
+# 启动与 status 都必须先采纳该事实，否则按缺省端口误判离线
+# （285H 实机：真实端口 2027，status 按 8080 探测报「gateway: 离线」）。
+# 旧实现用 sed -n '1s/[^0-9]//gp' 取端口：文件本身全为数字时不发生替换，
+# 带 p 标志的替换不打印，结果恒为空、采纳逻辑形同虚设；改用 tr 取数字。
+adopt_gateway_port() {
+    [ -s "$RUNTIME_DIR/gateway.port" ] || return 1
+    local p
+    p="$(tr -cd '0-9' < "$RUNTIME_DIR/gateway.port" 2>/dev/null | head -c 5)"
+    [ -n "$p" ] || return 1
+    [ "$p" -ge 1 ] 2>/dev/null && [ "$p" -le 65535 ] 2>/dev/null || return 1
+    wait_for_health "http://127.0.0.1:${p}" 1 || return 1
+    GATEWAY_PORT="$p"
+    GATEWAY_URL="http://127.0.0.1:${GATEWAY_PORT}"
+    return 0
 }
 
 _sock_alive() {
@@ -1126,11 +1185,10 @@ apply_package() {
         chmod 600 "$AIRY_HOME/config/install.env" 2>/dev/null || true
     fi
     if [ -f "$AIRY_HOME/bin/agentrt-env.sh" ] \
-       && ! grep -q 'LD_LIBRARY_PATH' "$AIRY_HOME/bin/agentrt-env.sh" 2>/dev/null; then
-        printf '\nexport LD_LIBRARY_PATH="${AIRY_HOME}/lib:${LD_LIBRARY_PATH:-}"\n' \
-            >> "$AIRY_HOME/bin/agentrt-env.sh"
+       && grep -q '^export LD_LIBRARY_PATH=' "$AIRY_HOME/bin/agentrt-env.sh" 2>/dev/null; then
+        sed_inplace '/^export LD_LIBRARY_PATH=/d' "$AIRY_HOME/bin/agentrt-env.sh"
         chmod 700 "$AIRY_HOME/bin/agentrt-env.sh" 2>/dev/null || true
-        log info "agentrt-env.sh 已补写 LD_LIBRARY_PATH 注入（0.1.6c 自愈）"
+        log info "agentrt-env.sh 已移除 LD_LIBRARY_PATH 注入（0.1.21 收敛）"
     fi
     local _entry="$AIRY_HOME/bin/airymaxrt"
     local _entry_resolved="$_entry"
@@ -1402,6 +1460,66 @@ ver_resolve() {
     printf '%s' "${v#v}"
 }
 
+# 自托管服务可见性：managed.d 片段只是声明面，必须落到进程才算在线。
+# 此前 status 只列核心 daemon 群，用户装好 llama-server 后无从确认它是否
+# 被 supervisor 拉起——「自托管没有页面」的观感即来于此。
+_managed_rows() {
+    local _d="$AIRY_HOME/config/managed.d" _f _n _b _e _st
+    [ -d "$_d" ] || return 0
+    for _f in "$_d"/*.env; do
+        [ -f "$_f" ] || continue
+        _n="$(sed -n 's/^AIRYRT_MANAGED_NAME=//p' "$_f" 2>/dev/null | head -1)"
+        [ -n "$_n" ] || continue
+        _b="$(sed -n 's/^AIRYRT_MANAGED_BIN=//p' "$_f" 2>/dev/null | head -1)"
+        _e="$(sed -n 's/^AIRYRT_MANAGED_EP=//p' "$_f" 2>/dev/null | head -1)"
+        _st="offline"
+        if [ -n "$_b" ] && { pgrep -f "$_b" >/dev/null 2>&1 ||
+             pgrep -x "$(basename "$_b")" >/dev/null 2>&1; }; then
+            _st="online"
+        fi
+        printf '%s|%s|%s\n' "$_n" "$_st" "${_e:-}"
+    done
+}
+
+# 清单字段取值：$1=清单 $2=条目标识（"path": "bin/x"）$3=字段名。
+# 清单逐条目一行（install.sh manifest_write），按行匹配即可，无需 JSON 解析器。
+man_field() {
+    [ -f "$1" ] || return 0
+    awk -v p="\"path\": \"$2\"" -v f="\"$3\": \"" '
+        index($0, p) && index($0, f) {
+            rest = substr($0, index($0, f) + length(f))
+            print substr(rest, 1, index(rest, "\"") - 1)
+            exit
+        }' "$1"
+}
+
+# 每二进制版本与 sha256（0.1.21 §33.2 #6）：版本取安装清单为该件登记的发布
+# 标识，sha256 取当前文件实测值；两者不符即 drift——就地覆盖式升级把同目录
+# 混成两个发布时，这一列是唯一可机器判定的证据（§33.3 #20）。
+status_bins() {
+    local h="$1" mf="$1/install-manifest.json" f rel sz sha ver msha drift
+    local out="" drift_n=0
+    for f in "$h"/bin/*; do
+        [ -f "$f" ] || continue
+        rel="bin/$(basename "$f")"
+        sz="$(wc -c < "$f" 2>/dev/null | tr -d ' \n')"
+        case "${sz:-}" in ''|*[!0-9]*) sz=0 ;; esac
+        sha="$(sha256_file "$f")"
+        [ -n "$sha" ] || sha="unknown"
+        ver="$(man_field "$mf" "$rel" tag)"
+        ver="${ver#tag:}"
+        [ -n "$ver" ] || ver="unknown"
+        msha="$(man_field "$mf" "$rel" sha256)"
+        drift=false
+        if [ -n "$msha" ] && [ "$msha" != "$sha" ]; then
+            drift=true
+            drift_n=$((drift_n + 1))
+        fi
+        out="${out}{\"name\":\"$(basename "$f")\",\"size\":${sz},\"sha256\":\"${sha}\",\"version\":\"${ver}\",\"drift\":${drift}},"
+    done
+    printf '%s|%s' "${out%,}" "$drift_n"
+}
+
 status_json() {
     local ok=1 k v
     local comp="" dm=""
@@ -1416,6 +1534,13 @@ status_json() {
         fi
     done
     comp="${comp%,}"
+    # TUI 是可选能力件：缺失不算安装不完整（服务端/无 cargo 主机本就无此件），
+    # 但必须可被 machine-readable 面看见，避免「status 全绿、--tui 到运行时才 126」。
+    if [ -x "$AIRY_HOME/bin/agentrt-tui" ]; then
+        comp="${comp},\"tui\":true"
+    else
+        comp="${comp},\"tui\":false"
+    fi
     local env_ok=false pkg_ok=false ver
     [ -f "$AIRY_HOME/config/install.env" ] && env_ok=true
     [ -f "$SCRIPT_DIR/../VERSION" ] && pkg_ok=true
@@ -1439,10 +1564,22 @@ status_json() {
         stale="${stale}\"${sd}\","
     done
     stale="${stale%,}"
+    adopt_gateway_port || true
     wait_for_health "$GATEWAY_URL" 1 && gw=online
+    local mg="" _mn _ms _me
+    while IFS='|' read -r _mn _ms _me; do
+        [ -n "$_mn" ] || continue
+        mg="${mg}{\"name\":\"${_mn}\",\"state\":\"${_ms}\",\"ep\":\"${_me}\"},"
+    done <<< "$(_managed_rows)"
+    mg="${mg%,}"
     [ "$ok" = 1 ] && ok=true || ok=false
-    printf '{"ok":%s,"version":"%s","home":"%s","profile":"%s","components":{%s},"config":{"install_env":%s},"gateway":"%s","daemons":{%s},"config_stale":[%s]}\n' \
-        "$ok" "$ver" "$AIRY_HOME" "${AIRYRT_PROFILE:-auto}" "$comp" "$env_ok" "$gw" "$dm" "$stale"
+    local _bins _bdrift
+    _bins="$(status_bins "$AIRY_HOME")"
+    _bdrift="${_bins##*|}"
+    _bins="${_bins%|*}"
+    [ -n "${_bdrift:-}" ] || _bdrift=0
+    printf '{"ok":%s,"version":"%s","home":"%s","profile":"%s","components":{%s},"binaries":[%s],"bin_drift":%s,"config":{"install_env":%s},"gateway":"%s","daemons":{%s},"managed":[%s],"config_stale":[%s]}\n' \
+        "$ok" "$ver" "$AIRY_HOME" "${AIRYRT_PROFILE:-auto}" "$comp" "$_bins" "$_bdrift" "$env_ok" "$gw" "$dm" "$mg" "$stale"
     [ "$ok" = true ] || return 1
 }
 
@@ -1457,6 +1594,8 @@ case "$CMD" in
         echo "用法: airymaxrt [airy_cli 参数]（默认进入 TUI 渲染层）"
         echo "      airymaxrt version     显示版本号（等同 --version）"
         echo "      airymaxrt cli [airy_cli 参数]  行式模式（不经 TUI 渲染层）"
+        echo "      airymaxrt local [setup|install|status|...]  自托管模型管理"
+        echo "                        （setup 为交互向导；直接透传 ops/airy-local）"
         echo "      airymaxrt profile [full|minimal|auto]  查看/切换运行画像（硬件自适应）"
         echo "      airymaxrt monitor   硬件监控：检测到能力增强自动恢复功能"
         echo "                        （monitor --daemon 后台常驻 / --stop 停止）"
@@ -1482,6 +1621,29 @@ case "$CMD" in
         FRONTEND_TUI=0
         shift
         CLI_ARGS=("$@")
+        ;;
+    local)
+        # 自托管统一入口：把向导/安装/状态/卸载透传给 ops/airy-local，
+        # 用户无需知道脚本在仓库或安装包的哪个位置——这是「没有交互页面」
+        # 的直接原因：此前本地模型完全没有可发现的命令入口。
+        _AL_BIN=""
+        for _c in "$AIRY_HOME/bin/airy-local" \
+                  "$AIRYRT_HOME/tools/scripts/ops/bin/airy-local" \
+                  "$SCRIPT_DIR/../../../../tools/scripts/ops/bin/airy-local"; do
+            if [ -x "$_c" ]; then
+                _AL_BIN="$_c"
+                break
+            fi
+        done
+        if [ -z "$_AL_BIN" ]; then
+            _AL_BIN="$(command -v airy-local 2>/dev/null || true)"
+        fi
+        if [ -z "$_AL_BIN" ]; then
+            log error "airy-local 未找到（安装包缺少 tools/scripts/ops/bin/airy-local）"
+            exit 1
+        fi
+        shift
+        exec "$_AL_BIN" "$@"
         ;;
     stop)
         # B13 收摊归一唯一入口：supervisor.shutdown（daemon 群随之退出）
@@ -1659,6 +1821,7 @@ case "$CMD" in
                 log info "PATH 引导: ${_BD} 已在 PATH 中（输入 airymaxrt 即可启动）"
             fi
         fi
+        adopt_gateway_port || true
         if wait_for_health "$GATEWAY_URL" 1; then
             log info "gateway: 在线（${GATEWAY_URL}）"
         else
@@ -1675,6 +1838,16 @@ case "$CMD" in
             log info "daemon 群: 核心链路（llm/think/agent/tool）全部就绪"
         else
             log warn "daemon 群: 核心链路未全部就绪（运行 airymaxrt 拉起，或查看 logs/ 诊断）"
+        fi
+        _mf="$(_managed_rows)"
+        if [ -n "$_mf" ]; then
+            printf '%s\n' "$_mf" | while IFS='|' read -r _mn _ms _me; do
+                if [ "$_ms" = "online" ]; then
+                    log info "自托管 $_mn: 在线（${_me:-local}）"
+                else
+                    log warn "自托管 $_mn: 未运行（${_me:-local}）——airymaxrt local status 查看"
+                fi
+            done
         fi
         _stale="$(_cfg_stale)"
         if [ -n "$_stale" ]; then
@@ -1815,6 +1988,14 @@ case "$CMD" in
                 _dn_fail "$_dn_nm: 缺失或不可执行"
             fi
         done
+        # TUI 缺失是能力缺口而非安装损坏：判定为 WARN，并给出两条可执行修法，
+        # 避免用户到 airy_cli --tui 才看到 126。
+        if [ -x "$AIRY_HOME/bin/agentrt-tui" ]; then
+            _dn_pass "agentrt-tui: $AIRY_HOME/bin/agentrt-tui"
+        else
+            _dn_warn "agentrt-tui: 缺失——/tui 与 airymaxrt --tui 不可用（源码安装需 cargo；二进制安装请确认包内含该件）"
+            log warn "  修法: 安装 cargo 后执行 airymaxrt reinstall，或改用 airymaxrt cli 进行一次性对话"
+        fi
         if [ ! -f "$AIRY_HOME/config/secrets.env" ]; then
             _dn_warn "secrets.env: 缺失——API 模式请在 $AIRY_CFG_DIR/secrets.env 写 <KEY>=<值>，或把模型行改为 mode: local"
         else
@@ -2163,8 +2344,13 @@ if [ -f "$AIRY_HOME/bin/agentrt-env.sh" ]; then
     safe_source "$AIRY_HOME/bin/agentrt-env.sh" || log warn "运行环境脚本异常，已忽略注入失败部分"
     AIRY_HOME="$_AIRY_HOME_RESOLVED"
     export AIRY_HOME
-    RUNTIME_DIR="${AIRY_HOME}/run"
+    RUNTIME_DIR="${AIRY_RUNTIME_DIR:-${AIRY_HOME}/run}"
     log debug "agentrt-env.sh 注入后恢复 AIRY_HOME=$AIRY_HOME RUNTIME_DIR=$RUNTIME_DIR"
+fi
+# 无安装面（源码树直接运行）时 cupolas_d 无口令可读，显式声明开发口径；
+# 安装布局带 config/install.env，由穹顶自行读取口令，不开这个开关。
+if [ -z "${AIRY_VAULT_PASSWORD:-}" ] && [ ! -f "$AIRY_HOME/config/install.env" ]; then
+    export AIRY_ALLOW_EMPTY_VAULT=1
 fi
 upd_boot_recover
 _near=""
@@ -2234,11 +2420,19 @@ launch_frontend() {
     # 直接跳过前端，以 daemon count 为口径打印运行态。
     if [ "${#CLI_ARGS[@]}" -eq 0 ] && stdin_is_null; then
         _FRONTEND_SKIPPED=1
+        # 不静默：stdin=/dev/null 在 IDE 内建终端、管道与部分 Windows 终端里很常见，
+        # 旧行为只打 debug，用户看到的就是「短命令没起界面」。显式给出判据与修法。
+        log warn "未进入交互界面：stdin 不是终端（/dev/null 或非 TTY）"
+        log warn "  需要 TUI：在真实终端执行 airymaxrt --tui；一次性对话：airymaxrt cli"
         boot_line "守护进程群运行中（daemon count=$(daemon_count)）"
         return 0
     fi
     export AIRY_GATEWAY_URL="$GATEWAY_URL"
-    export AIRY_AGENT_FILE="$AGENT_FILE"
+    if [ -n "$AGENT_FILE" ]; then
+        export AIRY_AGENT_FILE="$AGENT_FILE"
+    else
+        unset AIRY_AGENT_FILE
+    fi
     # A-9 H4：标记启动来源，CLI 据此绑定父进程死亡联动（PDEATHSIG）。
     export AIRY_LAUNCHED_BY="airymaxrt"
     if [ "$FRONTEND_TUI" = "1" ] && [ -t 0 ] && [ -t 1 ]; then
@@ -2246,17 +2440,29 @@ launch_frontend() {
             clear_front_screen
             log info "进入交互界面（Ctrl+C 退出）"
         fi
-        set -- --tui "${CLI_ARGS[@]}"
+        # bash 3.2（macOS 系统自带）在 set -u 下把空数组的 "${arr[@]}"
+        # 判为 unbound variable（4.4 才修正）；此处按 POSIX 惯用式展开。
+        set -- --tui ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
     else
-        set -- "${CLI_ARGS[@]}"
+        set -- ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
     fi
     "$CLI_BIN" "$@" <&0 &
     TUI_PID=$!
-    wait "$TUI_PID" || return $?
-    return 0
+    # 前端死因不能被吞掉：wait 对信号终止的子进程返回 128+signum
+    # （129=HUP、130=INT、143=TERM）。旧实现 `wait || return $?` 让
+    # 「界面一闪即退」在启动器日志里没有任何可判读痕迹。
+    local front_rc=0
+    wait "$TUI_PID" || front_rc=$?
+    if [ "$front_rc" -ge 128 ] && [ "$front_rc" -le 192 ]; then
+        log warn "前端被信号终止（rc=$front_rc，signal=$((front_rc - 128))）"
+    elif [ "$front_rc" -ne 0 ]; then
+        log warn "前端退出（rc=$front_rc）"
+    fi
+    return "$front_rc"
 }
 
 GATEWAY_ALIVE=0
+adopt_gateway_port || true
 if wait_for_health "$GATEWAY_URL" 1; then
     GATEWAY_ALIVE=1
     log info "gateway 在线（${GATEWAY_URL}），本次复用（不重复拉起）"
@@ -2391,7 +2597,8 @@ else
         log warn "gateway_d 未找到，对话功能不可用（仅 CLI 降级可用）"
     fi
     mkdir -p "$RUNTIME_DIR" 2>/dev/null || true
-    printf '%s\n' "$GATEWAY_PORT" > "$RUNTIME_DIR/gateway.port" 2>/dev/null || true
+    # 端口事实的唯一写入者是绑定方 gateway_d；启动器只消费该文件，
+    # 不预写——预写会在 gateway 未起或改端口时留下与真实监听不符的值。
 
     # 期望态声明写入画像（supervisor 启动时只读装载）
     launch_decl_sync "$CORE_LIST"
