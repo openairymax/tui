@@ -260,6 +260,7 @@ impl GatewayClient {
         let needs_intent = result.get("needs_intent").cloned();
         let needs_criteria = result.get("needs_criteria").cloned();
         let verification = result.get("verification").cloned();
+        let stop_reason = text_of("stop_reason");
 
         info!(
             "← task/submit OK ({}ms, {} tokens, task={})",
@@ -280,6 +281,7 @@ impl GatewayClient {
             resume_token,
             rounds_used,
             rounds_limit,
+            stop_reason,
             usage,
             task_id,
             plan_id,

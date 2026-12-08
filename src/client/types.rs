@@ -53,6 +53,10 @@ pub struct RunResponse {
     pub rounds_used: Option<i64>,
     #[serde(default)]
     pub rounds_limit: Option<i64>,
+    /// N-7：run_end 的暂停原话（done/cancelled/rounds_limit/budget_exhausted）。
+    /// 暂停/失败说明以该值为准，轮次仅作量后缀（旧引擎缺键时为 None）。
+    #[serde(default)]
+    pub stop_reason: Option<String>,
     /// C-15：服务端任务身份（task_id 即本次 run_id，CLI/TUI/SDK 与重连
     /// 共享同一条时间线）。
     #[serde(default)]

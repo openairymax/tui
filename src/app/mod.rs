@@ -46,6 +46,7 @@ mod poll;
 mod selfhost;
 mod session;
 mod session_store;
+mod stop;
 mod task;
 mod task_store;
 mod text;

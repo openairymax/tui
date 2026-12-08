@@ -127,10 +127,8 @@ impl App {
             return false;
         }
         self.resume_token = r.resume_token.clone();
-        let budget = match (r.rounds_used, r.rounds_limit) {
-            (Some(u), Some(l)) => format!("（工具轮次 {}/{} 已用尽）", u, l),
-            _ => String::new(),
-        };
+        // N-7：暂停原话取 run_end.stop_reason（轮次账仅作量后缀）
+        let brief = super::stop::stop_brief(r);
         let token_hint = if self.resume_token.is_some() {
             "已保存续跑令牌。"
         } else {
@@ -140,8 +138,8 @@ impl App {
         self.add_message(
             MessageRole::System,
             format!(
-                "任务已暂停：工具轮次预算耗尽{}{}输入{}。",
-                budget,
+                "任务已暂停：{}。{}输入{}。",
+                brief,
                 token_hint,
                 TaskState::choices()
             ),

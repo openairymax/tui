@@ -218,6 +218,7 @@ impl GatewayClient {
         let mut run_status: Option<String> = None;
         let mut resume_out: Option<String> = None;
         let mut rounds_used: Option<i64> = None;
+        let mut stop_reason: Option<String> = None;
         let mut rounds_limit: Option<i64> = None;
         // C-15：服务端任务身份/模式裁决（run_start 元数据）与门禁/降级事实
         let mut task_id: Option<String> = None;
@@ -428,6 +429,8 @@ impl GatewayClient {
                     resume_out = ev.data_str(gen::AIRY_RS_K_RESUME_TOKEN).map(str::to_string);
                     rounds_used = ev.data_i64(gen::AIRY_RS_K_ROUNDS_USED);
                     rounds_limit = ev.data_i64(gen::AIRY_RS_K_ROUNDS_LIMIT);
+                    // N-7：暂停原话随终态帧下发；界面据此说明"为什么停"。
+                    stop_reason = ev.data_str(gen::AIRY_RS_K_STOP_REASON).map(str::to_string);
                     // C-17：复核证据随终态帧下发（成功亦含 ok=true），
                     // 界面据此逐项呈现判据结果。
                     verification = ev.data.get(gen::AIRY_RS_K_VERIFICATION).cloned();
@@ -523,6 +526,7 @@ impl GatewayClient {
             resume_token: resume_out,
             rounds_used,
             rounds_limit,
+            stop_reason,
             task_id,
             plan_id,
             mode,
