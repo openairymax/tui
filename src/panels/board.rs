@@ -243,7 +243,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         }
         if entries.is_empty() {
             lines.push(Line::from(Span::styled(
-                "  暂无执行实例：运行任务后 work_hall 状态在此展示（$AIRY_HOME/state/work_hall_state.json）。",
+                "  暂无执行实例：运行任务后由 gateway hall.board 提供看板数据。",
                 Style::default().fg(style::faint()),
             )));
         } else {
