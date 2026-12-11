@@ -40,6 +40,10 @@ use crate::engine::sched::{Beat, Cfg, Lane, Sched};
 // 显式 use 优先于 ratatui 前奏里的同名 `style` 模块。
 use crate::{engine, keys, present, style};
 
+/// 非 TTY 退出提示：只引用发行包真实存在的可执行与开关。
+const NON_TTY_HINT: &str =
+    "无交互终端不支持对话渲染；存活探针：airymaxrt --probe；环境诊断：airymaxrt doctor";
+
 /// AgentRT Terminal User Interface
 #[derive(Parser)]
 #[command(
@@ -166,7 +170,7 @@ pub async fn run() {
         let code = engine::exit::Code::Usage;
         eprintln!("❌ AirymaxRT TUI 需要交互式终端（stdin/stdout 均为 TTY）。");
         eprintln!("   当前为标准输入/输出被重定向或接入管道。");
-        eprintln!("   改用行式对话：airy chat");
+        eprintln!("   {}", NON_TTY_HINT);
         eprintln!("❌ {}（退出码 {}）", code.human(), code.code());
         std::process::exit(code.code());
     }
@@ -665,5 +669,17 @@ async fn run_app<B: Backend>(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NON_TTY_HINT;
+
+    #[test]
+    fn non_tty_hint_references_real_commands() {
+        assert!(NON_TTY_HINT.contains("airymaxrt --probe"));
+        assert!(NON_TTY_HINT.contains("airymaxrt doctor"));
+        assert!(!NON_TTY_HINT.contains("airy chat"));
     }
 }
