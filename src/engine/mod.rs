@@ -46,5 +46,6 @@ pub(crate) mod screen;
 pub(crate) mod selfhost;
 pub(crate) mod term;
 pub(crate) mod toast;
+pub(crate) mod ui_state;
 pub(crate) mod view;
 pub(crate) mod window;
