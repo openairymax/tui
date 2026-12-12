@@ -77,7 +77,8 @@ mod tests {
         (home, App::new("agents/main.agent.yaml", gw))
     }
 
-    fn track(total: usize, viewport: usize) -> Rect {
+    /// 右侧 1 列、10 行高的轨道（对话区形态）。
+    fn track() -> Rect {
         Rect {
             x: 40,
             y: 2,
@@ -101,7 +102,7 @@ mod tests {
     #[test]
     fn press_on_track_positions_the_view() {
         let (_h, mut a) = app("mouse-track");
-        let area = track(100, 10);
+        let area = track();
         a.hits.push(Zone::Scroll { total: 100, viewport: 10 }, area);
         assert!(a.mouse_press(40, 2), "轨道命中应抓住拖动");
         assert_eq!(a.scroll_offset, 90, "首行 = 顶部 = 距底 90 行");
@@ -113,7 +114,7 @@ mod tests {
     #[test]
     fn drag_follows_the_row_only() {
         let (_h, mut a) = app("mouse-drag");
-        a.hits.push(Zone::Scroll { total: 100, viewport: 10 }, track(100, 10));
+        a.hits.push(Zone::Scroll { total: 100, viewport: 10 }, track());
         a.mouse_drag(6);
         assert_eq!(a.scroll_offset, 50, "第 5 行 = 一半偏移");
     }
