@@ -158,8 +158,9 @@ impl<B: Backend> Backend for Metered<B> {
     }
 }
 
-/// `Backend: Write` 的转发（ratatui 契约要求；字节计数在更内层完成）。
-impl<B: Backend> Write for Metered<B> {
+/// `Write` 的转发（聚类后端本身是写入器；字节计数在更内层完成）。
+/// ratatui 0.28 的 `Backend` 不蕴含 `Write`，故此处显式要求两者。
+impl<B: Backend + Write> Write for Metered<B> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.inner.write(buf)
     }
