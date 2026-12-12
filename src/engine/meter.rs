@@ -166,7 +166,9 @@ impl<B: Backend + Write> Write for Metered<B> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        // 后端同时具备 `Backend::flush` 与 `Write::flush`，此处转发的是后者
+        // （本 impl 实现的是 `Write`），故显式限定，避免方法解析歧义。
+        Write::flush(&mut self.inner)
     }
 }
 
