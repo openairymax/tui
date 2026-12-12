@@ -46,6 +46,14 @@ impl App {
                 self.open_link(&url);
                 false
             }
+            // 审批决议按钮（IS-35）：与 y/a/n 同源提交，点击即裁决。
+            Some(Hit {
+                zone: Zone::Approve { decision },
+                ..
+            }) => {
+                self.approve_request(decision.action());
+                false
+            }
             None => false,
         }
     }
@@ -168,5 +176,34 @@ mod tests {
         );
         assert!(!a.mouse_press(5, 4), "链接点击不进入拖动态");
         assert_eq!(a.toasts().len(), 1, "失败必须给出可见反馈");
+    }
+
+    /// IS-35（X5-11）：点击审批卡上的决议按钮即出队并回显，与 y/a/n 同源。
+    /// 决议提交走 `tool.approve`（后台任务），故需运行时上下文。
+    #[tokio::test]
+    async fn press_on_approve_button_resolves_the_head() {
+        let (_h, mut a) = app("mouse-approve");
+        a.approvals.push(crate::client::PendingApproval {
+            request_id: "r1".to_string(),
+            tool: "file_write".to_string(),
+            agent_id: String::new(),
+            params: "{}".to_string(),
+            created_at: Some(1_700_000_000),
+        });
+        a.hits.push(
+            Zone::Approve {
+                decision: crate::engine::hit::Decision::Deny,
+            },
+            Rect {
+                x: 10,
+                y: 8,
+                width: 12,
+                height: 1,
+            },
+        );
+        assert!(!a.mouse_press(12, 8), "审批点击不进入拖动态");
+        assert!(a.approvals.is_empty(), "决议后应立即出队");
+        let note = a.messages.back().expect("决议回显").content.clone();
+        assert!(note.contains("已拒绝工具「file_write」"), "{note}");
     }
 }

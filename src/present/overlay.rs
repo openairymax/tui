@@ -8,6 +8,7 @@
 use crate::app::App;
 use crate::engine::grid;
 use crate::engine::health::dur_cn;
+use crate::engine::hit::{Decision, Zone};
 use crate::style;
 use ratatui::{
     layout::Rect,
@@ -16,6 +17,11 @@ use ratatui::{
     widgets::Paragraph,
     Frame,
 };
+
+/// 审批决议按钮文案（渲染与命中登记同源，改文案不会让点击区错位）。
+pub(super) const BTN_ALLOW: &str = "[y] 允许本次";
+pub(super) const BTN_ALWAYS: &str = "[a] 本会话总是";
+pub(super) const BTN_DENY: &str = "[n] 拒绝（Esc）";
 
 /// 依赖降级横幅（0.1.19 U12，TUI 方案 §6.12 #1/#6）：单行常显最重依赖，
 /// 附真实存在的修复命令；恢复后由状态机撤销并进入冷却期，抖动计数进 /health。
@@ -157,14 +163,50 @@ pub(super) fn render_ime_cands(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// 工具审批提示条：pending 审批时在输入栏上方高亮显示（Claude Code 风格
-/// permission prompt），给出工具、主体与 [a]/[A]/[n] 快捷决议提示。
-pub(super) fn render_approval_banner(f: &mut Frame, area: Rect, app: &App) {
+/// permission prompt），给出工具、主体与 [y]/[a]/[n] 快捷决议。
+///
+/// IS-35（X1-14a / X5-11）：三个决议按钮同时登记进命中表，点击与按键走同一
+/// 提交路径（[`crate::engine::hit::Decision`]），审批不再需要切屏或多记键位。
+pub(super) fn render_approval_banner(f: &mut Frame, area: Rect, app: &mut App) {
+    // 先取出渲染与命中都要用的事实，避免与 `&mut app.hits` 借用交叠。
     let Some(a) = app.approvals.first() else {
         return;
     };
+    let (total, tool, agent, created, params) = (
+        app.approvals.len(),
+        a.tool.clone(),
+        a.agent_id.clone(),
+        a.created_at,
+        a.params.clone(),
+    );
+
     // 参数预览单行截断：避免长 JSON 撑满横幅。预算为列，故按显示宽度裁决：
-    // 此前按字符数兑现列预算，全角参数会把右侧 [a]/[A]/[n] 决议提示挤出横幅。
-    let params_preview = grid::clip(&a.params, area.width.saturating_sub(8) as usize);
+    // 此前按字符数兑现列预算，全角参数会把右侧 [y]/[a]/[n] 决议提示挤出横幅。
+    let params_preview = grid::clip(&params, area.width.saturating_sub(8) as usize);
+    // 决议按钮起始列（显示宽度）：预览宽度决定后两列，与下方 span 拼接同源。
+    let mut x = 3u16.saturating_add(grid::width(&params_preview) as u16).saturating_add(2);
+    for (label, decision) in [
+        (BTN_ALLOW, Decision::Allow),
+        (BTN_ALWAYS, Decision::Always),
+        (BTN_DENY, Decision::Deny),
+    ] {
+        // 越过右边界即宽度为 0，HitMap 会丢弃不可见按钮，不会误命中。
+        let col = area.x.saturating_add(x);
+        let w = (grid::width(label) as u16).min(area.right().saturating_sub(col));
+        app.hits.push(
+            Zone::Approve { decision },
+            Rect {
+                x: col,
+                y: area.y.saturating_add(1),
+                width: w,
+                height: 1,
+            },
+        );
+        x = x
+            .saturating_add(grid::width(label) as u16)
+            .saturating_add(2);
+    }
+
     let line1 = Line::from(vec![
         Span::styled(
             " ⚠ ",
@@ -179,8 +221,8 @@ pub(super) fn render_approval_banner(f: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            if app.approvals.len() > 1 {
-                format!("  ·  1 / {}", app.approvals.len())
+            if total > 1 {
+                format!("  ·  1 / {total}")
             } else {
                 String::new()
             },
@@ -189,16 +231,12 @@ pub(super) fn render_approval_banner(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             format!(
                 "  ·  主体: {}",
-                if a.agent_id.is_empty() {
-                    "unknown"
-                } else {
-                    &a.agent_id
-                }
+                if agent.is_empty() { "unknown" } else { &agent }
             ),
             Style::default().fg(style::dim()),
         ),
         Span::styled(
-            format!("  ·  工具: {}", a.tool),
+            format!("  ·  工具: {tool}"),
             Style::default()
                 .fg(style::accent())
                 .add_modifier(Modifier::BOLD),
@@ -206,7 +244,7 @@ pub(super) fn render_approval_banner(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             format!(
                 "  ·  时间: {}",
-                a.created_at
+                created
                     .map(|ts| chrono::DateTime::from_timestamp(ts as i64, 0)
                         .map(|dt| dt.format("%H:%M:%S").to_string())
                         .unwrap_or_else(|| "—".to_string()))
@@ -219,21 +257,21 @@ pub(super) fn render_approval_banner(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(format!("   {params_preview}")),
         Span::raw("  "),
         Span::styled(
-            "[y] 允许本次",
+            BTN_ALLOW,
             Style::default()
                 .fg(style::success())
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         Span::styled(
-            "[a] 本会话总是",
+            BTN_ALWAYS,
             Style::default()
                 .fg(style::accent())
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         Span::styled(
-            "[n] 拒绝（Esc）",
+            BTN_DENY,
             Style::default()
                 .fg(style::danger())
                 .add_modifier(Modifier::BOLD),

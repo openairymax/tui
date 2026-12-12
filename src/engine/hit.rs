@@ -23,6 +23,32 @@ pub(crate) enum Zone {
     /// 可点链接：`url` 已在登记期通过协议与分隔符校验，点击即交给系统
     /// 默认处理器（见 `engine::openurl`）。
     Link { url: String },
+    /// 审批决议按钮（IS-35）：与 y/a/n 键同源，点击即提交同一决议，
+    /// 无需切屏即可在流内裁决。
+    Approve { decision: Decision },
+}
+
+/// 工具审批的三档决议。取值词与 `tool.approve` 及键盘路径共用一处，
+/// 避免出现「点按钮允许」与「按 y 允许」提交不同文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// 允许本次调用
+    Allow,
+    /// 本会话内始终允许该工具
+    Always,
+    /// 拒绝本次调用
+    Deny,
+}
+
+impl Decision {
+    /// 提交给审批接口的决议词（唯一取值来源）。
+    pub(crate) fn action(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Always => "always",
+            Self::Deny => "deny",
+        }
+    }
 }
 
 /// 一条登记：目标及其在帧内的矩形。
