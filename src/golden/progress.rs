@@ -142,3 +142,29 @@ fn follow_badge_numeric_lifecycle() {
     fx.app.follow_observe(12, W);
     assert_eq!(fx.app.follow_badge(), None);
 }
+
+/// IS-15 滚动锚点：脱离底部时底部每新增一行，偏移同增一行——视口内首行
+/// 原地不动，内容不因流式输出自己往上跑；宽度变化是重排，不补偿。
+#[test]
+fn detached_viewport_stays_anchored_while_content_grows() {
+    let mut fx = Fixture::new("progress-anchor");
+    fx.app.chat_scroll_max = 40;
+    fx.app.follow_observe(100, W);
+    fx.app.scroll_offset = 12;
+    fx.app.follow_observe(100, W);
+    assert_eq!(12, fx.app.scroll_offset, "无新增时偏移不动");
+
+    fx.app.chat_scroll_max = 43;
+    fx.app.follow_observe(103, W);
+    assert_eq!(15, fx.app.scroll_offset, "新增 3 行须补偿 3 行");
+
+    // 钳位：补偿不得越过可滚范围（视口仍在表内，不会滚出底部）
+    fx.app.chat_scroll_max = 15;
+    fx.app.follow_observe(110, W);
+    assert_eq!(15, fx.app.scroll_offset, "偏移不得超过 chat_scroll_max");
+
+    // 重排（宽度变化）不是新增，不补偿
+    fx.app.chat_scroll_max = 60;
+    fx.app.follow_observe(140, W + 1);
+    assert_eq!(15, fx.app.scroll_offset, "重排不参与锚点补偿");
+}

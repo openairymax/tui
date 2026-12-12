@@ -406,11 +406,19 @@ impl App {
     /// 仅在脱离底部（scroll_offset > 0）时累计净新增行，回到未脱离态即
     /// 清零；宽度变化视为重排，只重置基线不计数。浮标值按发布节拍
     /// 节流，避免逐帧抖动导致文案不可读。
+    ///
+    /// 滚动锚点（IS-15 / X2-14）：偏移语义是「距底行数」，底部每新增一行，
+    /// 同样的偏移量就把视口整体上推一行——流式输出时表现为内容自己往上跑。
+    /// 故脱离底部时按新增行数补偿偏移，使视口内首行原地不动；钳位用本帧
+    /// 刚回写的 `chat_scroll_max`，不补偿到超出可滚范围。
     pub fn follow_observe(&mut self, total: usize, width: u16) {
         let reflow = width != self.last_width;
         self.last_width = width;
         if self.scroll_offset > 0 && !reflow {
-            self.follow_new = self.follow_new.saturating_add(total.saturating_sub(self.last_total));
+            let grew = u16::try_from(total.saturating_sub(self.last_total)).unwrap_or(u16::MAX);
+            let cap = self.chat_scroll_max.max(self.scroll_offset);
+            self.scroll_offset = self.scroll_offset.saturating_add(grew).min(cap);
+            self.follow_new = self.follow_new.saturating_add(grew as usize);
         }
         self.last_total = total;
         if self.scroll_offset == 0 {
