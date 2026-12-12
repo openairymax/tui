@@ -179,16 +179,6 @@ impl Meter {
         }
     }
 
-    /// 成帧总数。
-    pub(crate) fn frames(&self) -> u64 {
-        self.frames
-    }
-
-    /// 超预算帧数。
-    pub(crate) fn over(&self) -> u64 {
-        self.over
-    }
-
     /// 指定字段的分位统计（从采样环现算，不缓存）。
     fn pct(&self, pick: impl Fn(&Sample) -> u32) -> Pct {
         let mut buf = [0u32; RING_CAP];
@@ -344,7 +334,7 @@ mod tests {
         for _ in 0..3 {
             meter.note(Sample::default());
         }
-        assert_eq!(meter.frames(), 3);
+        assert_eq!(meter.frames, 3);
         let mut out = [0u32; RING_CAP];
         let n = meter.ring.collect(|s| usat(s.frame), &mut out);
         assert_eq!(&out[..n], &[1, 2, 3]);
@@ -356,7 +346,7 @@ mod tests {
         let mut meter = Meter::new();
         meter.note(sample(1_000));
         meter.note(sample(9_000));
-        assert_eq!(meter.over(), 1);
+        assert_eq!(meter.over, 1);
     }
 
     /// 环形缓冲不随帧数增长：3 倍容量后仍只保留最近 `RING_CAP` 帧。
@@ -367,6 +357,6 @@ mod tests {
             meter.note(Sample::default());
         }
         assert_eq!(meter.ring.len(), RING_CAP);
-        assert_eq!(meter.frames(), (RING_CAP * 3) as u64);
+        assert_eq!(meter.frames, (RING_CAP * 3) as u64);
     }
 }

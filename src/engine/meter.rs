@@ -228,7 +228,7 @@ mod tests {
 
         let c = counters.take();
         assert_eq!(c.cells, 80, "20×4 个单元格全部触碰");
-        assert!(c.write_us <= u32::MAX);
+        assert_eq!(counters.take().cells, 0, "取走后单元格计数归零");
     }
 
     /// 取走即清零：两帧不会互相累加。
