@@ -498,6 +498,15 @@ impl App {
             self.resume_token = None;
         }
 
+        // IS-24：单 pending 槽——在途回合未落定时再发请求会覆盖旧 pending，
+        // 旧回合的回复被静默丢弃，且新消息夹在旧回复之前造成串轮。此处统一
+        // 走插入队列（busy 期间按键路径同源），空闲后由主循环逐条提交。
+        if self.pending.is_some() {
+            self.queue_insert_chat(&input);
+            log::info!("submit_input: 在途回合未落定，输入转入插入队列");
+            return Ok(());
+        }
+
         // 记录输入历史（Alt+↑/↓ 浏览；去重，最新在后）
         self.push_history(&input);
 

@@ -593,7 +593,16 @@ impl App {
 
     /// 按给定时间戳落一条消息（会话恢复复用历史时刻，不伪造当前时间）。
     /// `stamp` 可为 HH:MM:SS 或 RFC3339；无法解析时原样保留，空则记「—」。
+    /// 归属当前回合（见 [`App::insert_message`] 的排序约束）。
     fn add_message_at(&mut self, role: MessageRole, content: String, stamp: &str) {
+        let turn = self.turn;
+        self.insert_message(role, content, stamp, turn);
+    }
+
+    /// 按回合归属落屏（IS-24）：消息插入到「最后一个 `turn` 不大于本消息
+    /// 回合」的位置，表恒按 (turn, id) 有序。带外到达的回复（回合结算、
+    /// 历史回放）因此回到自己的回合行区间，不会挂到后一回合的消息下。
+    fn insert_message(&mut self, role: MessageRole, content: String, stamp: &str, turn: u64) {
         let timestamp = if stamp.is_empty() {
             "—".to_string()
         } else if stamp.len() == 8 && stamp.as_bytes().get(2) == Some(&b':') {
@@ -623,13 +632,20 @@ impl App {
             content,
             timestamp,
             id: self.msg_seq,
+            turn,
             original_bytes,
         };
 
         if self.messages.len() >= MAX_CHAT_MESSAGES {
             self.messages.pop_front();
         }
-        self.messages.push_back(msg);
+        // 有序插入：跳过所有不晚于本回合的消息（同回合内 id 已单调）。
+        let at = self
+            .messages
+            .iter()
+            .position(|m| m.turn > turn)
+            .unwrap_or(self.messages.len());
+        self.messages.insert(at, msg);
         // 新消息不强制回底（P2-B）：用户正在向上滚动阅读时不打断视线。
         // scroll_offset 语义为「距底部向上滚的行数」，0 = 最新位置；
         // 用户在底部（0）时无需改动——lines 增长使 max_offset 增加，

@@ -159,7 +159,7 @@ impl App {
         policy: HistoryPolicy,
     ) -> Option<serde_json::Value> {
         // 当前会话的对话轮次（User/Agent），正序；跳过系统/工具展示消息
-        let mut rounds: Vec<(&str, String)> = Vec::with_capacity(16);
+        let mut rounds: Vec<(u64, &str, String)> = Vec::with_capacity(16);
         // 末条 user 消息是 submit_input 刚写入的当前输入（增强 prompt 的
         // 原始版），构建历史时跳过它，避免与 final_content 双写。
         let skip_last_user = self
@@ -177,15 +177,20 @@ impl App {
             if skip_last_user && i == total - 1 {
                 continue;
             }
-            // 连续同角色（如用户连发多条）：合并进上一条，保持交替约束
-            if rounds.last().map(|(r, _)| *r) == Some(role) {
-                if let Some((_, last)) = rounds.last_mut() {
+            // 同一回合内的连续同角色（如用户连发多条）合并进上一条，保持
+            // 交替约束；跨回合一律不合并（IS-24）：上一回合的答复不得借
+            // 合并挂到下一回合的问题下，否则模型会把新问题当成旧对话延续。
+            let same_round = rounds
+                .last()
+                .is_some_and(|(t, r, _)| *t == msg.turn && *r == role);
+            if same_round {
+                if let Some((_, _, last)) = rounds.last_mut() {
                     last.push('\n');
                     last.push_str(&msg.content);
                 }
                 continue;
             }
-            rounds.push((role, msg.content.clone()));
+            rounds.push((msg.turn, role, msg.content.clone()));
         }
         if policy == HistoryPolicy::Gated {
             if !needs_anaphora_history(input) {
@@ -199,14 +204,14 @@ impl App {
             return None;
         }
         // 边界标记包裹历史首尾
-        if let Some((_, first)) = rounds.first_mut() {
+        if let Some((_, _, first)) = rounds.first_mut() {
             *first = format!("{}{}", HIST_PREFIX, first);
         }
-        if let Some((_, last)) = rounds.last_mut() {
+        if let Some((_, _, last)) = rounds.last_mut() {
             *last = format!("{}{}", last, HIST_SUFFIX);
         }
         let mut msgs: Vec<serde_json::Value> = Vec::with_capacity(rounds.len() + 1);
-        for (role, content) in &rounds {
+        for (_, role, content) in &rounds {
             msgs.push(serde_json::json!({ "role": role, "content": content }));
         }
         msgs.push(serde_json::json!({ "role": "user", "content": final_content }));

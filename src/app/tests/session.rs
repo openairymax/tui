@@ -245,3 +245,86 @@ fn b1_memory_hit_carries_turn_annotation() {
     assert_eq!(hits2[0].turn, None, "旧格式无 turn 标注应为 None");
 }
 
+
+/// IS-24：带外到达的回复按回合归属插回自己的行区间，不挂在后一回合的
+/// 用户消息下（表恒按 (turn, id) 有序，而非按到达顺序追加）。
+#[test]
+fn is24_late_reply_returns_to_its_own_turn() {
+    let _h = crate::test_env::Home::new("is24-order");
+    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
+    let mut app = App::new("agents/main.agent.yaml", gw);
+
+    app.turn = 1;
+    app.add_message(MessageRole::User, "第一问".to_string());
+    app.turn = 2;
+    app.add_message(MessageRole::User, "第二问".to_string());
+    // 第一回合的回复在第二问之后才落定
+    app.insert_message(MessageRole::Agent, "第一答".to_string(), "10:00:01", 1);
+
+    let order: Vec<(&str, u64)> = app
+        .messages
+        .iter()
+        .map(|m| (m.content.as_str(), m.turn))
+        .collect();
+    assert_eq!(
+        order,
+        vec![("第一问", 1), ("第一答", 1), ("第二问", 2)],
+        "迟到的回复必须回到自己的回合"
+    );
+    // id 仍单调（缓存键不复用），与落屏次序解耦
+    let ids: Vec<u64> = app.messages.iter().map(|m| m.id).collect();
+    assert!(ids.windows(2).all(|w| w[0] != w[1]), "id 不得复用: {:?}", ids);
+}
+
+/// IS-24：历史构建按回合分组——跨回合的连续同角色消息不合并，上一回合的
+/// 答复不得挂到下一回合的问题下。
+#[test]
+fn is24_history_never_merges_across_turns() {
+    let _h = crate::test_env::Home::new("is24-history");
+    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
+    let mut app = App::new("agents/main.agent.yaml", gw);
+
+    app.turn = 1;
+    app.add_message(MessageRole::User, "上一问".to_string());
+    app.add_message(MessageRole::Agent, "上一答".to_string());
+    // 下一回合先落了系统补记（Agent 角色），当前输入随后到达
+    app.turn = 2;
+    app.add_message(MessageRole::Agent, "本轮补记".to_string());
+    app.add_message(MessageRole::User, "当前问题".to_string());
+
+    let prompt = app.build_context_prompt("当前问题");
+    let history = app
+        .build_history_messages(&prompt, "当前问题", HistoryPolicy::Full)
+        .expect("Full 策略应注入历史");
+    let arr = history.as_array().expect("messages array");
+    assert_eq!(arr.len(), 4, "三回合消息 + 本轮 prompt: {:?}", arr);
+    let second = arr[1]["content"].as_str().unwrap();
+    let third = arr[2]["content"].as_str().unwrap();
+    assert!(second.contains("上一答"), "第二回合答复保持独立: {second}");
+    assert!(
+        !third.contains("上一答"),
+        "跨回合不得合并（新回复不得挂在上一条消息下）: {third}"
+    );
+    assert!(third.contains("本轮补记"), "第三条应为本轮补记: {third}");
+}
+
+/// IS-24：在途回合未落定时再提交不覆盖 pending——输入转入插入队列，
+/// 既不丢用户输入，也不静默丢弃在途回合的回复。
+#[test]
+fn is24_submit_while_busy_queues_input() {
+    let _h = crate::test_env::Home::new("is24-busy");
+    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
+    let mut app = App::new("agents/main.agent.yaml", gw);
+
+    app.submit_input("第一条").expect("submit");
+    assert!(app.is_busy(), "首条应立即发起请求");
+    app.submit_input("第二条").expect("submit");
+    assert!(app.is_busy(), "在途回合不得被覆盖");
+    assert_eq!(app.insert_queue.len(), 1, "第二条应入队");
+    assert_eq!(app.insert_queue.front().map(String::as_str), Some("第二条"));
+    assert!(
+        !app.messages.iter().any(|m| m.content == "第二条"),
+        "入队期间不得先落用户消息（避免与在途回复串轮）"
+    );
+    app.abort_task();
+}

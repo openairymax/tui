@@ -71,6 +71,8 @@ fn rebuild(recs: &[MemoryRecord], seq: &mut u64) -> VecDeque<ChatMessage> {
             content: r.content.clone(),
             timestamp: r.timestamp.clone(),
             id: *seq,
+            // 水合正文全部属于历史回合（IS-24）：早于任何在线回合。
+            turn: ChatMessage::HIST_TURN,
             original_bytes: r.content.len(),
         });
     }

@@ -235,6 +235,7 @@ mod tests {
             content: content.to_string(),
             timestamp: "00:00:00".to_string(),
             id: ChatMessage::NO_ID,
+            turn: 0,
             original_bytes: content.len(),
         }
     }

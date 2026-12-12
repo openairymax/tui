@@ -60,6 +60,10 @@ pub struct ChatMessage {
     pub timestamp: String,
     /// 稳定消息 id（0.1.9 W8）：虚拟滚动的行高缓存键，单调分配、永不复用
     pub id: u64,
+    /// 回合归属（IS-24）：同一回合的消息共用一个轮号，落屏按 (turn, id) 有序。
+    /// 迟到的回复据此插回自己的回合，不会挂到后一回合的消息下，也不与后一
+    /// 回合的同角色消息合并（历史构建按回合分组）。
+    pub turn: u64,
     /// 裁剪前原始字节数（0.1.19 §5.3 originalBytes）：未裁剪时等于 content 长度
     pub original_bytes: usize,
 }
@@ -67,6 +71,10 @@ pub struct ChatMessage {
 impl ChatMessage {
     /// 流式哨兵 id：不进缓存、不参与身份判断
     pub const NO_ID: u64 = u64::MAX;
+
+    /// 历史回合号（从 mem_d 水合或 --resume 回放的消息）：恒早于任何在线回合，
+    /// 故回放期间用户已发出新消息时，历史仍落在其之前而不是追加到末尾。
+    pub const HIST_TURN: u64 = 0;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -292,6 +292,8 @@ pub(super) fn render_tail(out: &mut Vec<Line<'static>>, app: &App, width: usize)
             content: format!("{}▍", preview),
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             id: ChatMessage::NO_ID,
+            // 流式预览属于本回合：落定时以同回合的正式消息替换（IS-24）。
+            turn: app.turn,
             original_bytes: app.streaming_text.len(),
         };
         block::render(out, &streaming_msg, width, false, false);

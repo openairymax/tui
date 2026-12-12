@@ -83,7 +83,9 @@ impl App {
         }
         self.replay_at_ms = now_ms;
         if let Some((role, text, stamp)) = self.replay.pop_front() {
-            self.add_message_at(role, text, &stamp);
+            // 历史回合归属 0（早于任何在线回合）：回放期间用户若已发出新消息，
+            // 历史仍落在其之前，而不是按到达顺序追加到末尾（IS-24）。
+            self.insert_message(role, text, &stamp, ChatMessage::HIST_TURN);
         }
         if self.replay.is_empty() {
             let total = self.replay_total;

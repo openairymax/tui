@@ -98,6 +98,7 @@ mod tests {
             content: content.to_string(),
             timestamp: ts.to_string(),
             id: 1,
+            turn: 0,
             original_bytes: content.len(),
         }
     }
