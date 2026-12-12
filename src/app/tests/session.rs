@@ -310,8 +310,8 @@ fn is24_history_never_merges_across_turns() {
 
 /// IS-24：在途回合未落定时再提交不覆盖 pending——输入转入插入队列，
 /// 既不丢用户输入，也不静默丢弃在途回合的回复。
-#[test]
-fn is24_submit_while_busy_queues_input() {
+#[tokio::test]
+async fn is24_submit_while_busy_queues_input() {
     let _h = crate::test_env::Home::new("is24-busy");
     let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
     let mut app = App::new("agents/main.agent.yaml", gw);
