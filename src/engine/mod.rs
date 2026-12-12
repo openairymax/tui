@@ -33,6 +33,7 @@ pub(crate) mod fold;
 pub(crate) mod grid;
 pub(crate) mod guard;
 pub(crate) mod health;
+pub(crate) mod hit;
 pub(crate) mod layout;
 pub(crate) mod leader;
 pub(crate) mod link;

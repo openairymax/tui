@@ -22,7 +22,7 @@
 use anyhow::Result;
 use clap::Parser;
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEventKind},
     execute,
 };
 use log::{debug, error, info, warn};
@@ -420,6 +420,10 @@ async fn run_app<B: Backend>(
     // 未捕获：首轮按 app 期望值（默认捕获）下发 Enable，退出必走 Disable。
     let mut mouse_on = false;
 
+    // 左键是否抓住滚动轨道（0.1.21 IS-16）：按下时由命中表裁决，拖动沿用
+    // 同一判定，抬起即复位。轨道外的拖动不接管——那是用户在选中文本。
+    let mut drag_track = false;
+
     loop {
         let now_ms = base.elapsed().as_millis() as u64;
         // 单调时刻注入（U12）：应用层不自行读时钟，健康时长/时间线/诊断
@@ -663,6 +667,19 @@ async fn run_app<B: Backend>(
                         } else {
                             app.wheel_down(app.wheel_lines(shift, ctrl));
                         }
+                    }
+                    // 0.1.21 IS-16：左键点击/拖动。语义全部由渲染期登记的
+                    // 命中表给出（tab 切换、轨道定位），事件侧不推算布局。
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        drag_track = app.mouse_press(m.column, m.row);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if drag_track {
+                            app.mouse_drag(m.row);
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        drag_track = false;
                     }
                     _ => {}
                 }

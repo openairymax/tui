@@ -40,6 +40,7 @@ mod health;
 mod input;
 mod mode;
 mod model;
+mod mouse;
 mod panel;
 mod pipeline;
 mod plugins;
@@ -109,6 +110,10 @@ pub struct App {
     /// Shift 加速 / Ctrl 细粒度）；Ctrl+M 会话级切换，关闭后保留终端原生
     /// 文本选择（V11.1）。
     pub mouse_capture: bool,
+    /// 帧内命中表（0.1.21 IS-16）：渲染每帧在起点清空并登记可交互区域
+    /// （会话 tab、滚动轨道），鼠标事件只查表，不反推布局。渲染未跑过时
+    /// 表为空，此时点击一律无动作。
+    pub(crate) hits: crate::engine::hit::HitMap,
     /// 焦点视图消息快照（0.1.18 B11/W14）：Alt+F 打开时取最近一条回复
     /// 克隆，渲染与滚动均基于快照，不受后续消息影响；Esc 退出即弃。
     pub focus_msg: Option<ChatMessage>,
@@ -428,6 +433,7 @@ impl App {
             last_total: 0,
             last_width: 0,
             mouse_capture: true,
+            hits: crate::engine::hit::HitMap::new(),
             focus_msg: None,
             focus_scroll: 0,
             focus_scroll_max: 0,

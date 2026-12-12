@@ -69,6 +69,15 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             width: 1,
             height: area.height,
         };
+        // 轨道登记进命中表（0.1.21 IS-16）：列/行几何与下面绘制同源，
+        // 点击与拖动按纵向比例定位，事件侧不必知道轨道在哪一列。
+        app.hits.push(
+            crate::engine::hit::Zone::Scroll {
+                total: frame.total,
+                viewport,
+            },
+            sb_area,
+        );
         let mut state = ScrollbarState::new(frame.total)
             .position(frame.from_top)
             .viewport_content_length(viewport);
