@@ -20,6 +20,9 @@ pub(crate) enum Zone {
     /// 滚动轨道：`total` 为内容总行数，`viewport` 为当前视口行数，
     /// 二者与渲染同帧取值，点击按纵向比例换算成距顶偏移。
     Scroll { total: usize, viewport: usize },
+    /// 可点链接：`url` 已在登记期通过协议与分隔符校验，点击即交给系统
+    /// 默认处理器（见 `engine::openurl`）。
+    Link { url: String },
 }
 
 /// 一条登记：目标及其在帧内的矩形。

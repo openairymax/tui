@@ -11,6 +11,7 @@
 
 mod block;
 mod flow;
+mod link;
 mod view;
 mod welcome;
 
@@ -57,6 +58,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     app.page_step = viewport as u16;
     app.chat_scroll_max = frame.total.saturating_sub(viewport) as u16;
     app.follow_observe(frame.total, body_w);
+
+    // 可见行里的地址登记为可点区域（0.1.21 IS-16 / X5-11b）。先于滚动条
+    // 登记：轨道只占最右 1 列，压在正文上时必须优先响应。
+    link::register(&mut app.hits, &frame.lines, area);
 
     f.render_widget(Paragraph::new(Text::from(frame.lines)), area);
 

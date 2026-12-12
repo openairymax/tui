@@ -60,7 +60,8 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  Alt+O       - 展开/折叠长系统消息".to_string(),
         "  Ctrl+M      - 鼠标滚轮捕获开关（默认开：滚轮滚动对话；关：保终端文本选择，".to_string(),
         "                Shift 翻页 / Ctrl 单行）".to_string(),
-        "  鼠标左键    - 点会话 tab 切换；点/拖最右列滚动条定位（拖动跟随指针）".to_string(),
+        "  鼠标左键    - 点会话 tab 切换；点/拖最右列滚动条定位；点对话里的链接用系统浏览器打开"
+            .to_string(),
         "  Enter       - 发送消息".to_string(),
         "  Alt+Enter   - 换行（多行输入）".to_string(),
         "  Ctrl+C      - 退出 TUI".to_string(),

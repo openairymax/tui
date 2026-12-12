@@ -39,6 +39,13 @@ impl App {
                 self.scroll_to_row(y, rect, total, viewport);
                 true
             }
+            Some(Hit {
+                zone: Zone::Link { url },
+                ..
+            }) => {
+                self.open_link(&url);
+                false
+            }
             None => false,
         }
     }
@@ -64,6 +71,21 @@ impl App {
         let max = total.saturating_sub(viewport);
         let from_top = hit::offset_at(y, track, total, viewport);
         self.scroll_offset = max.saturating_sub(from_top).min(u16::MAX as usize) as u16;
+    }
+
+    /// 打开点中的链接。成功与否都留一条可核对的记录：日志给排障，瞬态
+    /// 提示给用户（打开器缺失是常见环境问题，静默失败会让人以为点击没生效）。
+    fn open_link(&mut self, url: &str) {
+        match crate::engine::openurl::open(url) {
+            Ok(()) => {
+                self.add_log("INFO", format!("打开链接：{url}"));
+                self.toast(format!("已在系统浏览器打开：{url}"));
+            }
+            Err(e) => {
+                self.add_log("WARN", format!("打开链接失败：{url}（{e}）"));
+                self.toast(format!("无法打开链接：{e}"));
+            }
+        }
     }
 }
 
@@ -126,5 +148,25 @@ mod tests {
         a.scroll_offset = 7;
         assert!(!a.mouse_press(5, 5));
         assert_eq!(a.scroll_offset, 7, "未命中不得改动滚动位置");
+    }
+
+    /// 链接命中走打开路径。这里用被协议白名单拒绝的地址：拒绝分支不
+    /// spawn 任何进程，测试因此没有副作用，同时覆盖了「失败要可见」。
+    #[test]
+    fn press_on_link_reports_a_rejected_target() {
+        let (_h, mut a) = app("mouse-link");
+        a.hits.push(
+            Zone::Link {
+                url: "file:///etc/passwd".to_string(),
+            },
+            Rect {
+                x: 3,
+                y: 4,
+                width: 18,
+                height: 1,
+            },
+        );
+        assert!(!a.mouse_press(5, 4), "链接点击不进入拖动态");
+        assert_eq!(a.toasts().len(), 1, "失败必须给出可见反馈");
     }
 }
