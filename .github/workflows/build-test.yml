@@ -29,6 +29,14 @@ on:
 permissions:
   contents: read
 
+# 跨仓取用点：sdk-rust 与 commons 的开发线在 dev/hubs-01，两条仓都没有
+# 可用的 main 分支；此前写死 ref: main，checkout 在取 sdk-rust 时即
+# "failed with exit code 1"（run 48904636879 实证），Rust 腿从未进入编译。
+# 取用点集中在此，换线只改这里。（与 main 线的 build-test 同一取值口径。）
+env:
+  SDK_REF: dev/hubs-01
+  AGENTRT_REF: main
+
 concurrency:
   group: build-test-${{ github.ref }}
   cancel-in-progress: true
@@ -55,7 +63,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: openairymax/sdk-rust
-          ref: main
+          ref: ${{ env.SDK_REF }}
           path: sdk/sdk-rust
 
       # 版本 SSoT（agentrt/VERSION）
@@ -63,7 +71,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: openairymax/agentrt
-          ref: main
+          ref: ${{ env.AGENTRT_REF }}
           path: agentrt
 
       # 协议 schema SSoT（commons/include/airy_run_stream.h）
@@ -71,7 +79,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: openairymax/commons
-          ref: main
+          ref: ${{ env.SDK_REF }}
           path: agentrt/commons
 
       - uses: dtolnay/rust-toolchain@stable
@@ -114,21 +122,21 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: openairymax/sdk-rust
-          ref: main
+          ref: ${{ env.SDK_REF }}
           path: sdk/sdk-rust
 
       - name: Checkout agentrt
         uses: actions/checkout@v4
         with:
           repository: openairymax/agentrt
-          ref: main
+          ref: ${{ env.AGENTRT_REF }}
           path: agentrt
 
       - name: Checkout commons
         uses: actions/checkout@v4
         with:
           repository: openairymax/commons
-          ref: main
+          ref: ${{ env.SDK_REF }}
           path: agentrt/commons
 
       - uses: dtolnay/rust-toolchain@stable
