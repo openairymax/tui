@@ -234,10 +234,25 @@ impl App {
         let prompt = prompt.to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let ok = match gateway.health_check().await {
-                Ok(h) => h.status == "healthy" || h.status == "ok",
-                Err(_) => false,
-            };
+            // 首连探测按预算重试（IS-30）：启动竞态下首探常打在 gateway 绑定
+            // 端口之前，单次失败即判「网关不可达」会逼用户重发首条消息。
+            // 退避与抖动上限见 engine::link::connect_backoff_ms（有单测）。
+            let mut ok = false;
+            for attempt in 1..=crate::engine::link::CONNECT_TRIES {
+                ok = match gateway.health_check().await {
+                    Ok(h) => h.status == "healthy" || h.status == "ok",
+                    Err(_) => false,
+                };
+                if ok || attempt == crate::engine::link::CONNECT_TRIES {
+                    break;
+                }
+                let jitter = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| u64::from(d.subsec_nanos()))
+                    .unwrap_or(0);
+                let wait = crate::engine::link::connect_backoff_ms(attempt, jitter);
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
             let _ = tx.send(PendingOutcome::Connect(ok));
         });
         self.begin_busy();
