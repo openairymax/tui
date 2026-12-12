@@ -94,13 +94,17 @@ jobs:
         working-directory: sdk/tui
         run: cargo build --workspace
 
-      - name: Test
-        working-directory: sdk/tui
-        run: cargo test --workspace
-
+      # 静态检查先于测试（run 48918277277 实证）：此前 Clippy 排在 Test
+      # 之后，一次测试失败就让整条腿停在测试步，lint 结论根本没有产出——
+      # 树是否 lint 干净对当轮结论不可见，修完测试还要再等一轮才知道。
+      # Clippy 也是最快的门禁（不跑用例），先失败先反馈。
       - name: Clippy
         working-directory: sdk/tui
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: sdk/tui
+        run: cargo test --workspace
 
   macos-build-test:
     # 终端用户面 macOS 腿：编译 + 全部测试（crossterm/ratatui 跨平台
