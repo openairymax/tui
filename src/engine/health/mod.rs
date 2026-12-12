@@ -27,9 +27,11 @@ use crate::budget::{DEGRADED_BANNER_COOLDOWN_MS, MAX_HEALTH_PANEL_ITEMS};
 
 mod diag;
 
-pub(crate) use diag::{
-    diag_report, dur_cn, Cause, ErrAgg, ErrEntry, Stamp, Timeline, UNREACH,
-};
+pub(crate) use diag::{diag_report, dur_cn, ErrAgg, ErrEntry, Stamp, Timeline, UNREACH};
+// `Cause` 只有 golden 与健康用例消费（均 cfg(test)），生产构建下再导出即
+// 未使用导入，clippy -D warnings 判红。
+#[cfg(test)]
+pub(crate) use diag::Cause;
 
 /// 依赖状态迁移（由 observe 返回，调用方据此决定是否记录事件）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

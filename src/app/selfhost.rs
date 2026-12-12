@@ -127,6 +127,7 @@ mod tests {
 
     #[test]
     fn page_step_is_positive() {
-        assert!(SH_PAGE >= 5);
+        // 常量断言在运行期是恒真比较，clippy 要求改为常量求值（-D warnings）。
+        const { assert!(SH_PAGE >= 5) };
     }
 }

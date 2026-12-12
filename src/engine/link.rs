@@ -129,6 +129,6 @@ mod tests {
             .map(|a| connect_backoff_ms(a, u64::MAX))
             .sum();
         assert!(worst <= 1_500, "worst={worst}");
-        assert!(CONNECT_TRIES >= 2, "首探失败一次不得判死");
+        const { assert!(CONNECT_TRIES >= 2, "首探失败一次不得判死") };
     }
 }
