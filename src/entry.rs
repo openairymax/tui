@@ -29,6 +29,7 @@ use log::{debug, error, info, warn};
 use ratatui::prelude::*;
 use ratatui::TerminalOptions;
 use std::io::{self, IsTerminal};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::app::{ActivePanel, App};
@@ -289,7 +290,16 @@ async fn run_tui(
     // 声明在 guard 之后，Drop 逆序保证探测线程先于终端还原退出。
     let mut probe = engine::term::Probe::spawn();
 
-    let backend = CrosstermBackend::new(io::stdout());
+    // X8-05/X8-06：字节与单元格计数、后端分段耗时都挂在终端后端上，
+    // 故先构造共享计数器，再据此包装 stdout 与后端；计数只用于诊断。
+    let counters = engine::meter::Counters::new();
+    let backend = engine::meter::Metered::new(
+        CrosstermBackend::new(engine::meter::Writer::new(
+            io::stdout(),
+            Rc::clone(&counters),
+        )),
+        Rc::clone(&counters),
+    );
     let mut terminal = Terminal::with_options(
         backend,
         TerminalOptions {
@@ -342,7 +352,19 @@ async fn run_tui(
     info!("App state initialized. boot probe dispatched");
 
     // Main event loop
-    let result = run_app(&mut terminal, &mut app, boot, probe.as_mut()).await;
+    // IS-20：帧度量器随会话存活，退出前再输出一次窗口报告，便于事后定位
+    // 「卡在哪一段」（节拍报告只在长会话里触发）。
+    let mut frames = engine::frame::Meter::new();
+    let result = run_app(
+        &mut terminal,
+        &mut app,
+        boot,
+        probe.as_mut(),
+        &counters,
+        &mut frames,
+    )
+    .await;
+    frames.report();
 
     // Restore terminal —— T-03（P0-8）：每步独立容错，绝不 `?` 短路
     // （原还原链首步 disable_raw_mode 失败即跳过后续全部步骤，终端
@@ -412,6 +434,8 @@ async fn run_app<B: Backend>(
     app: &mut App,
     boot: &Boot,
     mut probe: Option<&mut engine::term::Probe>,
+    counters: &engine::meter::Counters,
+    frames: &mut engine::frame::Meter,
 ) -> Result<engine::exit::Code> {
     // 0.1.18 A 轨 §5A.3 W4：L4 调度层持有者，唯一节拍权威。时刻一律由本基准
     // 的单调毫秒注入（调度层禁止自取时钟），故节拍判定可被虚拟时钟直接驱动。
@@ -580,6 +604,18 @@ async fn run_app<B: Backend>(
             }
             let total_us = started.elapsed().as_micros() as u64;
             sched.note_frame(layout_us, total_us.saturating_sub(layout_us));
+            // IS-20：把本帧的四段耗时与体量交给度量器（采样环 + 可选 JSONL）。
+            // 后端计数在 Metered 包装层按帧累加，取走即清零，故一帧只取一次。
+            let count = counters.take();
+            frames.note(engine::frame::Sample {
+                layout_us: engine::frame::usat(layout_us),
+                present_us: engine::frame::usat(total_us.saturating_sub(layout_us)),
+                write_us: count.write_us,
+                flush_us: count.flush_us,
+                cells: count.cells,
+                bytes: count.bytes,
+                ..engine::frame::Sample::default()
+            });
         }
         app.render_degraded = compose.degraded();
 
