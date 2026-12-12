@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
 //! 内置拼音输入法（IME）：纯 Rust 词典引擎，直接消费 agentrt 生成的
-//! `airy_ime.dat`（commons/utils/ime，布局见 tools/gen_ime_dict.py），
+//! `airy_ime.dat`（tools/airy_cli/data，布局见同目录 gen_ime_dict.py），
 //! 零 FFI、零 C 构建依赖——x86/ARM/RISC-V 与 Windows/Linux/macOS 一致可用。
 //!
 //! `ImeEngine::load()` 一次性把词典读入内存并做 magic/version/边界/CRC32
@@ -199,10 +199,14 @@ impl ImeEngine {
             }
         }
         candidates.push(PathBuf::from("share/agentrt/ime/airy_ime.dat"));
-        // 开发布局：agentrt 源码树内联词典（伞仓 sdk/tui → agent-workload/agentrt）
+        // 开发布局：agentrt 源码树内联词典（伞仓 sdk/tui → agent-workload/
+        // agentrt）。词典的实际宿主是 tools/airy_cli/data（由同目录
+        // gen_ime_dict.py 生成），此前指向 commons/utils/ime/data——
+        // 该路径在源码树里不存在，开发布局恒取不到词典，IME 八条组合期
+        // 用例与两条加载用例在 CI 上整组失败（run 48905224563 实证）。
         candidates.push(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../agentrt/commons/utils/ime/data/airy_ime.dat"),
+                .join("../../agentrt/tools/airy_cli/data/airy_ime.dat"),
         );
         candidates.into_iter().find(|p| p.is_file())
     }
