@@ -18,7 +18,10 @@ name: build-test
 
 on:
   push:
-    branches: [main, "develop/**"]
+    # dev/** 是当前唯一在收提交的工作分支（dev/hubs-01）。此前只放行
+    # main 与 develop/**，工作分支上的每一笔提交都取不到本流水线结论——
+    # 「推了就算验过」在事实上没有发生，门禁等于对真实交付面缺席。
+    branches: [main, "develop/**", "dev/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
