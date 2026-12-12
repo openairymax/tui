@@ -387,6 +387,11 @@ impl App {
             self.rename_tab(input[7..].trim());
             return Ok(());
         }
+        if lower == "/export" || lower.starts_with("/export ") {
+            // 转写导出（IS-17 / X7-01）：lower 只用于判定，路径原样取保大小写。
+            self.cmd_export(input[7..].trim());
+            return Ok(());
+        }
         if lower == "/memory" {
             self.toggle_panel(ActivePanel::Memory);
             return Ok(());

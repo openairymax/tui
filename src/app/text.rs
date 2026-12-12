@@ -78,6 +78,8 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  /new        - 新建会话（Ctrl+T 等价）".to_string(),
         "  /close      - 关闭当前会话（主会话则清空）".to_string(),
         "  /rename     - 重命名当前会话：/rename <标题>".to_string(),
+        "  /export     - 导出当前会话转写：/export [路径]（缺省落 $AIRY_HOME/exports）"
+            .to_string(),
         "  /hiairy     - 重新打开首次启动向导".to_string(),
         "  /model      - 查看当前模型；/model <模型名> 切换并持久化".to_string(),
         "  /set-key    - 写入模型 API Key：/set-key <KEY> <VALUE>（写回 secrets.env，chmod 600）"
