@@ -328,3 +328,58 @@ async fn is24_submit_while_busy_queues_input() {
     );
     app.abort_task();
 }
+
+/// 只有「待回报投递失败」的测试后端：用于验证披露路径，不参与装配。
+struct NotifyStore {
+    pending: Vec<crate::skills::SkillNotice>,
+}
+
+impl crate::skills::SkillStore for NotifyStore {
+    fn save(&mut self, _skill: crate::skills::SkillRecord) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn find(&self, _q: &str, _limit: usize) -> Vec<crate::skills::SkillRecord> {
+        Vec::new()
+    }
+
+    fn list(&self) -> Vec<crate::skills::SkillRecord> {
+        Vec::new()
+    }
+
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn take_notices(&mut self) -> Vec<crate::skills::SkillNotice> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// IS-12：投递失败必须当场披露——「已沉淀」若只在镜像成立，重启后就成空话。
+#[test]
+fn skill_delivery_failure_is_disclosed_in_band() {
+    let _h = crate::test_env::Home::new("skill-notice");
+    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
+    let mut app = App::new("agents/main.agent.yaml", gw);
+    app.skills = Box::new(NotifyStore {
+        pending: vec![crate::skills::SkillNotice {
+            name: "deploy-arm64".into(),
+            reason: "connection refused".into(),
+        }],
+    });
+
+    app.poll_skills();
+    let note = app.messages.back().expect("披露消息");
+    assert_eq!(MessageRole::System, note.role);
+    assert!(note.content.contains("deploy-arm64"), "{}", note.content);
+    assert!(
+        note.content.contains("重启后将不存在"),
+        "必须说明后果：{}",
+        note.content
+    );
+
+    let before = app.messages.len();
+    app.poll_skills();
+    assert_eq!(before, app.messages.len(), "回报只披露一次");
+}

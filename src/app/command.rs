@@ -316,6 +316,20 @@ impl App {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
         }
     }
+
+    /// 技能投递失败回报（IS-12）：后台重投用尽后把「镜像里有、网关没有」
+    /// 的事实写进对话区。不披露就等于默认那句「已沉淀」是真的。
+    pub fn poll_skills(&mut self) {
+        for n in self.skills.take_notices() {
+            self.add_message(
+                MessageRole::System,
+                format!(
+                    "技能「{}」未能写入网关记忆服务（{}）：本次会话仍可召回，重启后将不存在。",
+                    n.name, n.reason
+                ),
+            );
+        }
+    }
 }
 
 // ── /mem 检索跟随（0.1.20 批次五）──────────────────────────────────────

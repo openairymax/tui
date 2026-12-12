@@ -379,7 +379,15 @@ impl App {
                             true
                         }
                         Err(e) => {
-                            log::warn!("skills: save failed: {}", e);
+                            // 入队失败即「技能没进网关」：镜像里有、重启后没有，
+                            // 只记日志会让用户以为已沉淀（IS-12）。
+                            log::error!("skills: save failed: {}", e);
+                            self.add_message(
+                                MessageRole::System,
+                                format!(
+                                    "经验未能沉淀为技能（{e}）：本次会话仍可召回，重启后将不存在。"
+                                ),
+                            );
                             false
                         }
                     },

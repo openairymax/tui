@@ -134,6 +134,25 @@ impl SkillRecord {
     }
 }
 
+/// 投递失败通知（IS-12）：技能只在镜像里、网关没有收到，必须回到界面上说，
+/// 否则「已沉淀」是一句会话结束就作废的假话。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillNotice {
+    pub name: String,
+    pub reason: String,
+}
+
+/// 每轮投递的退避起点（毫秒）：网关重启/瞬时 busy 在这条链上很常见，
+/// 一次失败就丢弃等于把「先成功后失效」写死进代码。
+const RETRY_BASE_MS: u64 = 200;
+/// 退避轮数上限：200 + 400 + 800 之后仍失败，判定为真失败并回报界面。
+const RETRY_ROUNDS: u32 = 3;
+
+/// 第 `round` 轮退避间隔（纯函数，单测判单调与上界）。
+fn backoff_ms(round: u32) -> u64 {
+    RETRY_BASE_MS << round.min(RETRY_ROUNDS)
+}
+
 /// 技能库后端 trait（E-4 跨平台一致性：Linux/macOS/Windows 路径统一）
 pub trait SkillStore: Send + Sync {
     /// 保存一条技能（同名技能视为再次沉淀，累加复用次数）
@@ -151,6 +170,10 @@ pub trait SkillStore: Send + Sync {
     fn backend_name(&self) -> &'static str {
         "gateway"
     }
+    /// 取走待回报的投递失败（IS-12）。默认后端同步落库，无此类事件。
+    fn take_notices(&mut self) -> Vec<SkillNotice> {
+        Vec::new()
+    }
 }
 
 /// 网关技能后端（TUI 唯一后端）。
@@ -166,6 +189,8 @@ pub struct GatewaySkillStore {
     mirror: Arc<Mutex<Vec<SkillRecord>>>,
     /// 写投递通道：save 立即入队，后台任务串行投递 `mem.write`
     tx: Option<tokio::sync::mpsc::UnboundedSender<SkillRecord>>,
+    /// 投递失败回报（writer 与界面共享）
+    notices: Arc<Mutex<Vec<SkillNotice>>>,
     /// 后端名（"gateway" / "volatile"），面板展示用
     backend: &'static str,
 }
@@ -184,13 +209,15 @@ impl GatewaySkillStore {
             }
         };
         let mirror: Arc<Mutex<Vec<SkillRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let notices: Arc<Mutex<Vec<SkillNotice>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        handle.spawn(writer(client.clone(), rx));
+        handle.spawn(writer(client.clone(), rx, notices.clone()));
         handle.spawn(hydrate(client.clone(), mirror.clone()));
         Self {
             client: Some(client),
             mirror,
             tx: Some(tx),
+            notices,
             backend: "gateway",
         }
     }
@@ -201,6 +228,7 @@ impl GatewaySkillStore {
             client: None,
             mirror: Arc::new(Mutex::new(Vec::new())),
             tx: None,
+            notices: Arc::new(Mutex::new(Vec::new())),
             backend: "volatile",
         }
     }
@@ -239,14 +267,23 @@ impl SkillStore for GatewaySkillStore {
                 }
             }
         };
-        // 权威存储在网关：入队后台投递 `mem.write`。投递失败（运行时已退出）
-        // 仅记日志——镜像已乐观更新，用户交互不因此中断。
+        // 权威存储在网关：入队后台投递 `mem.write`。通道已关闭说明投递链路
+        // 不在了，此时报 Ok 就是「先成功后失效」——调用方据此向用户宣称已沉淀，
+        // 而重启后什么都不剩（IS-12）。
         if let Some(tx) = &self.tx {
-            if tx.send(merged).is_err() {
-                log::warn!("skills: 网关写投递通道已关闭，技能仅在镜像");
-            }
+            tx.send(merged).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "网关写投递通道已关闭（技能未入队）",
+                )
+            })?;
         }
         Ok(())
+    }
+
+    fn take_notices(&mut self) -> Vec<SkillNotice> {
+        let mut guard = self.notices.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
     }
 
     fn find(&self, query: &str, limit: usize) -> Vec<SkillRecord> {
@@ -319,20 +356,56 @@ impl SkillStore for GatewaySkillStore {
 ///   data     = procedure（可复用执行步骤，技能正文）
 ///   metadata = { source:"tui", kind:"skill", name, category, trigger,
 ///                summary, lessons, tags, success_count, created_at }
-async fn writer(client: GatewayClient, mut rx: tokio::sync::mpsc::UnboundedReceiver<SkillRecord>) {
+///
+/// 失败处理（IS-12）：网关重启与瞬时 busy 在这条链上很常见，一次失败就丢弃
+/// 等于把「先成功后失效」写死。故按 `backoff_ms` 退避重投；退避用尽才判定真
+/// 失败，并把失败连同原因交回界面（`notices`），由 App 披露——镜像里的这条
+/// 记录在重启后不存在，用户必须当场知道。
+async fn writer(
+    client: GatewayClient,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<SkillRecord>,
+    notices: Arc<Mutex<Vec<SkillNotice>>>,
+) {
     while let Some(rec) = rx.recv().await {
-        // 技能正文以 procedure 为准；其后备为 summary，保证 data 非空。
-        let data = if rec.procedure.trim().is_empty() {
-            rec.summary.clone()
-        } else {
-            rec.procedure.clone()
-        };
-        let params = serde_json::json!({
-            "data": data,
-            "metadata": rec.to_metadata(),
-        });
-        if let Err(e) = client.rpc_call("mem.write", params).await {
-            log::warn!("skills: mem.write 失败（技能仅在镜像，待下次水合）: {}", e);
+        deliver(&client, &rec, &notices).await;
+    }
+}
+
+/// 单条记录的投递（重试 + 回报）；与队列解耦以便逐条判据。
+async fn deliver(client: &GatewayClient, rec: &SkillRecord, notices: &Mutex<Vec<SkillNotice>>) {
+    // 技能正文以 procedure 为准；其后备为 summary，保证 data 非空。
+    let data = if rec.procedure.trim().is_empty() {
+        rec.summary.clone()
+    } else {
+        rec.procedure.clone()
+    };
+    let params = serde_json::json!({
+        "data": data,
+        "metadata": rec.to_metadata(),
+    });
+    let mut round = 0u32;
+    loop {
+        match client.rpc_call("mem.write", params.clone()).await {
+            Ok(_) => return,
+            Err(e) if round < RETRY_ROUNDS => {
+                log::warn!(
+                    "skills: mem.write 第 {} 次失败，{}ms 后重投: {}",
+                    round + 1,
+                    backoff_ms(round),
+                    e
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms(round))).await;
+                round += 1;
+            }
+            Err(e) => {
+                log::error!("skills: mem.write 连续 {} 次失败，回报界面: {}", round + 1, e);
+                let mut guard = notices.lock().unwrap_or_else(|p| p.into_inner());
+                guard.push(SkillNotice {
+                    name: rec.name.clone(),
+                    reason: e.to_string(),
+                });
+                return;
+            }
         }
     }
 }
@@ -610,5 +683,45 @@ mod tests {
         assert!(p.contains("procedure"));
         assert!(p.contains("任务执行过程"));
         assert!(p.contains("用户: 帮我修超时"));
+    }
+
+    /// 退避必须单调且上界有限：无限退避会让失败永远不回报，退避为 0 会
+    /// 把网关打成一串重试风暴。
+    #[test]
+    fn backoff_is_monotonic_and_bounded() {
+        let seq: Vec<u64> = (0..=RETRY_ROUNDS).map(backoff_ms).collect();
+        assert_eq!(vec![200, 400, 800, 1600], seq, "退避序列须可复算");
+        assert!(seq.windows(2).all(|w| w[1] > w[0]), "退避须单调递增");
+        assert!(backoff_ms(99) <= RETRY_BASE_MS << RETRY_ROUNDS, "上界必须有限");
+    }
+
+    /// 投递通道关闭时 save 必须报错：报 Ok 就是让调用方向用户宣称「已沉淀」，
+    /// 而网关一条都没收到（IS-12 根因）。
+    #[test]
+    fn save_fails_when_delivery_channel_is_closed() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let mut store = GatewaySkillStore {
+            client: None,
+            mirror: Arc::new(Mutex::new(Vec::new())),
+            tx: Some(tx),
+            notices: Arc::new(Mutex::new(Vec::new())),
+            backend: "gateway",
+        };
+        let skill = SkillRecord::new("x", "dev", "k", "s", "p", "l", "t");
+        let err = store.save(skill).expect_err("通道已关闭须报错");
+        assert_eq!(std::io::ErrorKind::BrokenPipe, err.kind());
+    }
+
+    /// 失败回报一次性取出：重复披露会在对话区刷出重复告警。
+    #[test]
+    fn notices_drain_once() {
+        let mut store = store();
+        store.notices.lock().unwrap().push(SkillNotice {
+            name: "a".into(),
+            reason: "r".into(),
+        });
+        assert_eq!(1, store.take_notices().len());
+        assert!(store.take_notices().is_empty());
     }
 }
