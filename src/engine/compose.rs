@@ -92,18 +92,43 @@ const fn backoff(faults: u32) -> u32 {
     }
 }
 
+/// 原子帧括约（IS-15 / X2-13）：支持同步输出（DEC 2026）的终端把一帧的全部
+/// 字节当作一次更新呈现，半帧不上屏；不支持该私有模式的终端按规范忽略，
+/// 等价 no-op。由后端实现，合成层只负责把一次 `terminal.draw` 括在中间。
+pub(crate) trait FrameSync {
+    /// 进入同步更新：后续字节在终端侧暂存。
+    fn begin_frame(&mut self) -> io::Result<()>;
+    /// 退出同步更新并冲刷：终端在此刻一次性呈现整帧。
+    fn end_frame(&mut self) -> io::Result<()>;
+}
+
+impl FrameSync for ratatui::backend::TestBackend {
+    fn begin_frame(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn end_frame(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// 单次成帧尝试：`catch_unwind` 边界（§5A.3 W10）。
 ///
 /// 隔离窗口置位期间，panic 钩子不得还原终端——否则备用屏退出、上一帧丢失、
 /// 隔离形同虚设。`AssertUnwindSafe` 的依据：回调 panic 时 ratatui 的
 /// flush/swap_buffers 不可达，Terminal 无半帧状态，跨边界继续使用安全。
+///
+/// 括约顺序固定为 begin → draw → end：draw 中途 panic 时 end 仍会执行，否则
+/// 终端会永久停在同步更新态（画面冻结），这比丢一帧严重得多。
 fn draw_once<B, F>(terminal: &mut Terminal<B>, render: F) -> Result<(), Fault>
 where
-    B: Backend,
+    B: Backend + FrameSync,
     F: FnOnce(&mut Frame),
 {
     term::set_render_guard(true);
+    let _ = terminal.backend_mut().begin_frame();
     let drawn = panic::catch_unwind(AssertUnwindSafe(|| terminal.draw(render)));
+    let _ = terminal.backend_mut().end_frame();
     term::set_render_guard(false);
     match drawn {
         Ok(Ok(_)) => Ok(()),
@@ -158,7 +183,7 @@ impl Compositor {
     /// 成帧尝试若干轮（不触碰后端）以避免自旋；冷却耗尽自动重试，成功一帧即自愈。
     pub(crate) fn frame<B, F>(&mut self, terminal: &mut Terminal<B>, render: F) -> FrameOutcome
     where
-        B: Backend,
+        B: Backend + FrameSync,
         F: FnOnce(&mut Frame),
     {
         if let Some(dead) = self.dead {
@@ -396,6 +421,18 @@ mod tests {
                 return Err(io::Error::new(kind, "注入写失败"));
             }
             Ok(())
+        }
+    }
+
+    /// 括约走与内容相同的写通道：故障注入同样落在 Begin/End 上，
+    /// 合成层必须原样收敛为后端故障而不是 panic。
+    impl FrameSync for FlakyBackend {
+        fn begin_frame(&mut self) -> io::Result<()> {
+            self.write()
+        }
+
+        fn end_frame(&mut self) -> io::Result<()> {
+            self.write()
         }
     }
 

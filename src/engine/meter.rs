@@ -19,9 +19,11 @@ use std::io::{self, Write};
 use std::rc::Rc;
 use std::time::Instant;
 
-use ratatui::backend::{Backend, WindowSize};
+use ratatui::backend::{Backend, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell as TermCell;
 use ratatui::layout::{Position, Size};
+
+use super::compose::FrameSync;
 
 /// 单帧计量结果（取走后计数归零，下一帧从零累加）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,6 +157,20 @@ impl<B: Backend> Backend for Metered<B> {
         let res = self.inner.flush();
         Counters::add(&self.counters.flush_us, us(start));
         res
+    }
+}
+
+/// 同步输出括约（IS-15 / X2-13）：DEC 2026 由 crossterm 以命令形式排队，
+/// 与内容写走同一个 writer，字节序天然正确。end 负责冲刷——Begin/End 单独
+/// 排队不会自己落到终端，不冲刷等于整帧不显示。
+impl<W: Write> FrameSync for Metered<CrosstermBackend<W>> {
+    fn begin_frame(&mut self) -> io::Result<()> {
+        crossterm::queue!(self.inner, crossterm::terminal::BeginSynchronizedUpdate)
+    }
+
+    fn end_frame(&mut self) -> io::Result<()> {
+        crossterm::queue!(self.inner, crossterm::terminal::EndSynchronizedUpdate)?;
+        self.inner.flush()
     }
 }
 
