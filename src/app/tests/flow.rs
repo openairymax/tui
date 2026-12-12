@@ -365,9 +365,11 @@ fn fallback_badge_is_transient_and_once() {
         last.content
     );
 
+    // 0.1.21 只读契约（b2d2e84）：镜像的写入面统一归 run 侧与 CLI 侧，
+    // 渲染层不再回投 mem.write——此前这里断言「本地多出一条记忆」，
+    // 与只读契约互斥，是分支未入闸期间积下的陈旧用例。
     let recent = app.memory.recent(4);
-    assert_eq!(recent.len(), 1, "仅一条助手记忆: {:?}", recent);
-    assert_eq!(recent[0].content, "降级回复正文", "记忆只存正文");
+    assert!(recent.is_empty(), "渲染层不得写镜像: {:?}", recent);
 
     app.apply_chat_result("追问".to_string(), Ok(run("正常回复")));
     let last = app.messages.back().expect("第二条回复已入库");
