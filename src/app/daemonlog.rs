@@ -17,17 +17,9 @@ use super::LogEntry;
 use crate::budget::{BACKEND_TAIL_BYTES, BACKEND_TAIL_LINES};
 
 /// 解析 daemon 日志目录（与 C 侧口径一致：AIRY_LOG_DIR 环境变量优先，
-/// 否则 $AIRY_HOME/data/agentrt/logs）。
+/// 否则 $AIRY_HOME/data/agentrt/logs）。解析在 paths 内唯一实现。
 pub fn log_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("AIRY_LOG_DIR") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    crate::paths::airy_home()
-        .join("data")
-        .join("agentrt")
-        .join("logs")
+    crate::paths::log_dir()
 }
 
 /// 单文件尾读：从文件末尾向前取一个字节窗，返回窗口内至多 TAIL 行。

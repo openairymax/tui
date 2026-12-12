@@ -44,6 +44,19 @@ pub fn airy_home_path(sub: &[&str]) -> PathBuf {
     p
 }
 
+/// 日志目录：`AIRY_LOG_DIR` 优先，否则 `$AIRY_HOME/data/agentrt/logs`。
+///
+/// 与 commons/platform 的 C 侧口径一致：两处各写一份解析会让「机制侧写的
+/// 日志，界面侧读不到」——目录名一改就静默分叉。本函数是唯一解析入口。
+pub fn log_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("AIRY_LOG_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    airy_home().join("data").join("agentrt").join("logs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,8 +164,40 @@ mod tests {
         }
     }
 
-    /// H10 防复发 grep 门禁：目录名 `.airymaxrt` 字面量只允许出现在
-    /// paths.rs（DEFAULT_DIR_NAME 单一权威源）与注释/文档中。其余源码若
+    /// 日志目录解析：`AIRY_LOG_DIR` 覆盖，空值视同未设置并落到 AIRY_HOME 下。
+    #[test]
+    fn log_dir_honours_env_override() {
+        let _g = lock_env();
+        let saved_log = std::env::var("AIRY_LOG_DIR").ok();
+        let saved_home = std::env::var("AIRY_HOME").ok();
+        std::env::set_var("AIRY_HOME", "/tmp/airy-log-home");
+
+        std::env::remove_var("AIRY_LOG_DIR");
+        assert_eq!(
+            log_dir(),
+            PathBuf::from("/tmp/airy-log-home/data/agentrt/logs"),
+            "未设置时落在 AIRY_HOME 下"
+        );
+        std::env::set_var("AIRY_LOG_DIR", "");
+        assert_eq!(
+            log_dir(),
+            PathBuf::from("/tmp/airy-log-home/data/agentrt/logs"),
+            "空值不得解析成当前目录"
+        );
+        std::env::set_var("AIRY_LOG_DIR", "/var/log/airy");
+        assert_eq!(log_dir(), PathBuf::from("/var/log/airy"));
+
+        match saved_log {
+            Some(v) => std::env::set_var("AIRY_LOG_DIR", v),
+            None => std::env::remove_var("AIRY_LOG_DIR"),
+        }
+        match saved_home {
+            Some(v) => std::env::set_var("AIRY_HOME", v),
+            None => std::env::remove_var("AIRY_HOME"),
+        }
+    }
+
+    /// H10 防复发 grep 门禁：目录名 `.airymaxrt` 字面量只允许出现在    /// paths.rs（DEFAULT_DIR_NAME 单一权威源）与注释/文档中。其余源码若
     /// 出现裸字面量说明又绕开了 airy_home() 单一入口，写入与读取将可能
     /// 分叉到不同目录。
     #[test]
