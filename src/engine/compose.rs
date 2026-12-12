@@ -261,7 +261,7 @@ impl Compositor {
 
 #[cfg(test)]
 mod tests {
-    use super::{backoff, Compositor, Dead, FrameOutcome, RETRY_CAP};
+    use super::{backoff, Compositor, Dead, FrameOutcome, FrameSync, RETRY_CAP};
     use ratatui::backend::{Backend, TestBackend, WindowSize};
     use ratatui::buffer::{Buffer, Cell as TermCell};
     use ratatui::layout::{Position, Size};
