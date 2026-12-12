@@ -429,7 +429,7 @@ fn leave_on_dead(err: io::Error) -> Result<engine::exit::Code> {
     }
 }
 
-async fn run_app<B: Backend>(
+async fn run_app<B: Backend + engine::compose::FrameSync>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     boot: &Boot,

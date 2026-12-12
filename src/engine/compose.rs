@@ -127,7 +127,9 @@ where
 {
     term::set_render_guard(true);
     let _ = terminal.backend_mut().begin_frame();
-    let drawn = panic::catch_unwind(AssertUnwindSafe(|| terminal.draw(render)));
+    // `CompletedFrame` 借用 terminal 到其析构为止，这里立刻收敛成 `()`，
+    // 否则 end_frame 的再借用与它冲突（E0501）。
+    let drawn = panic::catch_unwind(AssertUnwindSafe(|| terminal.draw(render).map(|_| ())));
     let _ = terminal.backend_mut().end_frame();
     term::set_render_guard(false);
     match drawn {

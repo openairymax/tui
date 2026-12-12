@@ -170,7 +170,8 @@ impl<W: Write> FrameSync for Metered<CrosstermBackend<W>> {
 
     fn end_frame(&mut self) -> io::Result<()> {
         crossterm::queue!(self.inner, crossterm::terminal::EndSynchronizedUpdate)?;
-        self.inner.flush()
+        // Backend 与 Write 都提供 flush，此处要的是把排队字节真正写出去。
+        std::io::Write::flush(&mut self.inner)
     }
 }
 
