@@ -126,8 +126,8 @@ fn render_input_status(f: &mut Frame, area: Rect, app: &App, text: &str) {
 
 /// 只读展示面板（无输入语义）在输入栏占位处给出的状态提示：输入栏仍显示，
 /// 但 Enter/普通字符不会汇入或发出对话共享输入（按键守卫在 main.rs）。
-fn panel_read_hint(p: ActivePanel) -> Option<&'static str> {
-    match p {
+fn panel_read_hint(app: &App) -> Option<&'static str> {
+    match app.active_panel {
         ActivePanel::Help => Some("帮助只读 · Esc 返回对话"),
         ActivePanel::Config => Some("配置只读 · Esc 返回对话"),
         ActivePanel::Logs => Some("日志只读 · ↑↓ 滚动 · Esc 返回对话"),
@@ -138,7 +138,12 @@ fn panel_read_hint(p: ActivePanel) -> Option<&'static str> {
         ActivePanel::Evolution => {
             Some("演化指标只读 · ↑↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回对话")
         }
-        ActivePanel::Focus => Some("焦点视图只读 · ↑↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回对话"),
+        // 检索命中跳转（IS-17）：命中表非空时提示 n/p，避免用户不知道能翻。
+        ActivePanel::Focus => Some(if app.search_hits.is_empty() {
+            "焦点视图只读 · ↑↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回对话"
+        } else {
+            "焦点视图只读 · n/p 检索跳转 · ↑↓ 滚动 · Esc 返回对话"
+        }),
         ActivePanel::SelfHost => {
             Some("自托管只读 · ↑↓ 滚动 · PgUp/PgDn 翻页 · Esc 返回对话")
         }
@@ -168,7 +173,7 @@ fn render_input_line(f: &mut Frame, area: Rect, app: &App) {
     // 只读面板（F1-F5 帮助/配置/日志/记忆/插件）在空输入时给出面板态提示：
     // 输入栏仍可见但与对话解耦——Enter/字符不会汇入或发出共享输入
     let (hint, hint_color) = if app.flow_phase == FlowPhase::Chat && app.input.is_empty() {
-        match panel_read_hint(app.active_panel) {
+        match panel_read_hint(app) {
             Some(h) => (h.to_string(), style::dim()),
             None => ("发送消息，Enter 发送".to_string(), style::faint()),
         }

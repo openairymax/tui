@@ -10,16 +10,16 @@
 // 且导出内容必须与所见一致——故此处直接序列化落屏消息表，不做二次
 // 渲染、摘要或重排。
 //
-// 全文检索不在本模块：导出解决"带走"，检索解决"找回"。后者仍列
-// IS-17 未收口，不因本模块而改判。
+// 全文检索不在本模块：导出解决"带走"，检索解决"找回"。后者见
+// `app/search.rs`（IS-17 / X8-04），两者共用同一份角色标签。
 
 use super::*;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-/// 角色标签：与对话区同形，导出件不经着色也能读懂谁说了什么。
-fn role_tag(role: MessageRole) -> &'static str {
+/// 角色标签：与对话区同形，导出件与检索摘要共用（改文案只改一处）。
+pub(super) fn role_tag(role: MessageRole) -> &'static str {
     match role {
         MessageRole::User => "我",
         MessageRole::Agent => "Airymax",

@@ -161,6 +161,18 @@ pub fn render_focus(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
     ];
     block::render(&mut lines, &msg, width, true, true);
+    // 检索跳转锚点（IS-17）：滚到首个含关键词的渲染行，留两行上下文；
+    // 锚点一次消费，随后由用户手动滚动接管，不会被重新拉回。
+    if let Some(needle) = app.focus_anchor.take() {
+        let needle = needle.to_ascii_lowercase();
+        let found = lines.iter().position(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            text.to_ascii_lowercase().contains(&needle)
+        });
+        if let Some(idx) = found {
+            app.focus_scroll = idx.saturating_sub(2);
+        }
+    }
     app.focus_scroll_max = lines.len().saturating_sub(viewport);
     let first = app.focus_scroll.min(app.focus_scroll_max);
     let body: Vec<Line<'static>> = lines.into_iter().skip(first).take(viewport).collect();

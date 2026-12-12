@@ -392,6 +392,11 @@ impl App {
             self.cmd_export(input[7..].trim());
             return Ok(());
         }
+        if lower == "/find" || lower.starts_with("/find ") {
+            // 会话全文检索（IS-17 / X8-04）：lower 只用于判定，关键词原样取。
+            self.cmd_find(input[5..].trim());
+            return Ok(());
+        }
         if lower == "/memory" {
             self.toggle_panel(ActivePanel::Memory);
             return Ok(());

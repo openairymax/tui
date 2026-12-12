@@ -387,6 +387,14 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
                 _ => {}
             }
         }
+        KeyCode::Char(c) if app.active_panel == ActivePanel::Focus => {
+            // 检索命中跳转（IS-17）：焦点视图只读，n/p 在命中列表内前进/后退
+            match c {
+                'n' | 'N' => app.find_step(true),
+                'p' | 'P' => app.find_step(false),
+                _ => {}
+            }
+        }
         KeyCode::Char(c) if app.active_panel == ActivePanel::Chat => {
             // 普通字符插入到光标位置（IME 拼音态：先经拼音输入法）。
             // 仅对话面板可写入共享输入；只读面板（Help/Config/Logs/

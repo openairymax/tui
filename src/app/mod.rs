@@ -45,6 +45,7 @@ mod panel;
 mod pipeline;
 mod plugins;
 mod poll;
+mod search;
 mod selfhost;
 mod session;
 mod session_store;
@@ -121,6 +122,15 @@ pub struct App {
     pub focus_scroll: usize,
     /// 焦点视图可滚总量（总行数 - 视口高度，渲染每帧回写，钳位用）。
     pub focus_scroll_max: usize,
+    /// 焦点视图一次性定位锚点（IS-17）：由命中跳转置位，渲染时滚到首个
+    /// 含该词的行并即刻消费——后续手动滚动不被重新拉回。
+    pub focus_anchor: Option<String>,
+    /// 检索关键词（IS-17）：空 = 从未检索。
+    pub(crate) search_needle: String,
+    /// 当前命中表（定位 + 摘要，不复制正文）。
+    pub(crate) search_hits: Vec<search::Hit>,
+    /// 命中游标（0 起，循环）。
+    pub(crate) search_at: usize,
     /// 渲染降级标志（0.1.18 §5A.3 W10）：合成层连续故障（渲染回调 panic /
     /// 后端写失败）时为真，状态条显示降级横幅；成功一帧即自愈转假。由主循环
     /// 每轮从合成层回写——本字段只作呈现，不参与任何判定。
@@ -437,6 +447,10 @@ impl App {
             focus_msg: None,
             focus_scroll: 0,
             focus_scroll_max: 0,
+            focus_anchor: None,
+            search_needle: String::new(),
+            search_hits: Vec::new(),
+            search_at: 0,
             render_degraded: false,
             browse_expanded: false,
             gateway,

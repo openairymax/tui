@@ -464,6 +464,7 @@ impl App {
             "/close".into(),
             "/rename".into(),
             "/export".into(),
+            "/find".into(),
             "/memory".into(),
             "/skills".into(),
             "/board".into(),
