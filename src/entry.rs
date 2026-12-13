@@ -90,6 +90,25 @@ fn default_gateway_url() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// 网关基址的单一解析面：显式 --gateway-url → AGENTRT_GATEWAY_URL（clap 已
+/// 注入）→ AIRY_GATEWAY_URL → run/gateway.port 兜底。启动器导出的环境变量是
+/// AIRY_GATEWAY_URL，此前 TUI 只认 AGENTRT_ 前缀，用户在部署侧做的覆盖会被
+/// 静默丢弃，最终连到端口文件里的缺省地址。
+fn pick_gateway(cli: Option<String>, env_alias: Option<String>) -> String {
+    for candidate in [cli, env_alias] {
+        if let Some(v) = candidate {
+            if !v.trim().is_empty() {
+                return v;
+            }
+        }
+    }
+    default_gateway_url()
+}
+
+fn gateway_base(cli: &Cli) -> String {
+    pick_gateway(cli.gateway_url.clone(), std::env::var("AIRY_GATEWAY_URL").ok())
+}
+
 /// A-9 H4：父进程（airy_cli）死亡联动。启动器被强杀时 CLI 经 PDEATHSIG
 /// 退出，TUI 若不做同样绑定就会在重启窗口内残留为孤儿并抢占终端。Linux 下
 /// 绑定 PR_SET_PDEATHSIG(SIGTERM)，并复查 getppid 处理「设置前父已死」竞态。
@@ -160,7 +179,7 @@ pub async fn run() {
     // 之后则永远走不到（0.1.20 P2-8）。
     let mut cli = Cli::parse();
     if cli.probe {
-        let url = cli.gateway_url.clone().unwrap_or_else(default_gateway_url);
+        let url = gateway_base(&cli);
         std::process::exit(crate::probe::run(&url));
     }
 
@@ -196,7 +215,7 @@ pub async fn run() {
     // 0.1.6h 修复：gateway 实际端口从 run/gateway.port 读取（完整启动器在
     // 端口漂移后固化；缺省 8080），并固定 127.0.0.1（localhost 可能解析
     // 到 ::1，而 gateway 只绑 IPv4 → 新安装"网关拉取不到"根因之一）。
-    let gateway_url = cli.gateway_url.clone().unwrap_or_else(default_gateway_url);
+    let gateway_url = gateway_base(&cli);
     info!("CLI args parsed:");
     info!("  gateway_url = {}", gateway_url);
     info!("  agent_file  = {}", cli.agent_file);
@@ -740,12 +759,31 @@ async fn run_app<B: Backend + engine::compose::FrameSync>(
 
 #[cfg(test)]
 mod tests {
-    use super::NON_TTY_HINT;
+    use super::{pick_gateway, NON_TTY_HINT};
 
     #[test]
     fn non_tty_hint_references_real_commands() {
         assert!(NON_TTY_HINT.contains("airymaxrt --probe"));
         assert!(NON_TTY_HINT.contains("airymaxrt doctor"));
         assert!(!NON_TTY_HINT.contains("airy chat"));
+    }
+
+    #[test]
+    fn gateway_explicit_argument_wins() {
+        assert_eq!(
+            pick_gateway(Some("http://a:1".into()), Some("http://b:2".into())),
+            "http://a:1"
+        );
+    }
+
+    #[test]
+    fn gateway_airy_env_is_honoured() {
+        assert_eq!(pick_gateway(None, Some("http://b:2".into())), "http://b:2");
+    }
+
+    #[test]
+    fn gateway_blank_overrides_fall_back_to_port_file() {
+        let picked = pick_gateway(Some("   ".into()), Some(String::new()));
+        assert!(picked.starts_with("http://127.0.0.1:"), "got {picked}");
     }
 }
