@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result};
 use log::{debug, error, info};
-use reqwest::Client as HttpClient;
+use reqwest::{Client as HttpClient, StatusCode};
 use std::time::{Duration, Instant};
 
 mod approval;
@@ -29,9 +29,24 @@ mod types;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_rpc;
 
 pub use stream::Unavailable;
 pub use types::*;
+
+/// 构造 JSON-RPC 2.0 信封——全客户端唯一的 `"jsonrpc"` 字面量（X1-29a）。
+///
+/// 信封形态是与 gateway 的线格式契约：只有这一处可以写版本串，其余调用点
+/// 一律经本函数组装，形态变更时不必在各业务方法里逐处搜索。
+fn rpc_envelope(id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+}
 
 /// Gateway API client for the TUI application.
 ///
@@ -61,6 +76,22 @@ impl GatewayClient {
             .map_err(|e| anyhow::anyhow!("Failed to create protocol client: {e}"))?;
 
         Ok(Self { base_url, http, rs })
+    }
+
+    /// gateway 的 JSON-RPC 根端点（所有直发调用的唯一入口地址）。
+    fn rpc_url(&self) -> String {
+        format!("{}/", self.base_url)
+    }
+
+    /// POST 一个 JSON-RPC 请求，返回（HTTP 状态, 响应体）。
+    ///
+    /// 状态判定交给调用方，但调用方必须先拿到真实状态：网关 5xx 返回非
+    /// JSON 错误页时，直接解析 body 只会得到「Failed to parse」，把上游
+    /// 故障误报成协议错误，误导排障方向。
+    async fn post_rpc(&self, request: &serde_json::Value) -> Result<(StatusCode, String)> {
+        let resp = self.http.post(self.rpc_url()).json(request).send().await?;
+        let status = resp.status();
+        Ok((status, resp.text().await?))
     }
 
     pub async fn health_check(&self) -> Result<HealthResponse> {
@@ -112,7 +143,7 @@ impl GatewayClient {
     ) -> Result<RunResponse> {
         // gateway 采用 JSON-RPC（POST /），method=task.submit：与 CLI 同一
         // 提交面，任务身份与终态由服务端统一产生
-        let url = format!("{}/", self.base_url);
+        let url = self.rpc_url();
         let mut params = serde_json::json!({
             "goal": prompt,
             "prompt": prompt,
@@ -143,12 +174,7 @@ impl GatewayClient {
                 params["gccp_answers"] = serde_json::Value::String(a.to_string());
             }
         }
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "task.submit",
-            "params": params,
-        });
+        let request = rpc_envelope(1, "task.submit", params);
 
         let start = Instant::now();
         info!(
@@ -157,10 +183,8 @@ impl GatewayClient {
             prompt.len(),
             session_id.unwrap_or("(网关生成)")
         );
-        let resp = self.http.post(&url).json(&request).send().await?;
+        let (status, body) = self.post_rpc(&request).await?;
         let elapsed = start.elapsed();
-        let status = resp.status();
-        let body = resp.text().await?;
 
         if !status.is_success() {
             error!(
@@ -303,16 +327,9 @@ impl GatewayClient {
     /// gateway 侧运行中请求注册表置位 cancelled，工具循环轮次间检查后中断，
     /// 原请求返回 -32800 "Request cancelled by user"。
     pub async fn cancel_session(&self, session_id: &str) -> Result<()> {
-        let url = format!("{}/", self.base_url);
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "agent.cancel",
-            "params": { "session_id": session_id },
-        });
-        let resp = self.http.post(&url).json(&request).send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
+        let params = serde_json::json!({ "session_id": session_id });
+        let request = rpc_envelope(2, "agent.cancel", params);
+        let (status, body) = self.post_rpc(&request).await?;
         if !status.is_success() {
             anyhow::bail!("agent.cancel HTTP {}: {}", status.as_u16(), body);
         }
@@ -335,20 +352,21 @@ impl GatewayClient {
     ///
     /// 公开给运维命令（/daemons /agents /tools /models /mem /rpc）复用；
     /// 方法须在 gateway 转发白名单内（agent.* / tool.* / llm.* / mem.* / hall.* 等）。
+    ///
+    /// 传输层失败（非 2xx）必须显式报出状态码：网关未启动/反代 502 时返回的
+    /// 是 HTML 错误页，若只看解析结果，会把「网关不可用」显示成「响应格式
+    /// 错误」，让用户排查错方向。响应体可能含守护内部细节，只写日志不上屏。
     pub async fn rpc_call(
         &self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let url = format!("{}/", self.base_url);
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": method,
-            "params": params,
-        });
-        let resp = self.http.post(&url).json(&request).send().await?;
-        let body = resp.text().await?;
+        let request = rpc_envelope(0, method, params);
+        let (status, body) = self.post_rpc(&request).await?;
+        if !status.is_success() {
+            error!("{}: HTTP {} → {}", method, status.as_u16(), body);
+            anyhow::bail!("{}: HTTP {}", method, status.as_u16());
+        }
         let json: serde_json::Value =
             serde_json::from_str(&body).context("Failed to parse JSON-RPC response")?;
         if let Some(err) = json.get("error") {
