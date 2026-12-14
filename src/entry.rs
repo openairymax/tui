@@ -42,8 +42,10 @@ use crate::engine::sched::{Beat, Cfg, Lane, Sched};
 use crate::{engine, keys, present, style};
 
 /// 非 TTY 退出提示：只引用发行包真实存在的可执行与开关。
+/// `--probe` 是本 TUI 自身的开关（`Cli::probe`），启动器 `airymaxrt` 的
+/// 分派表里没有它；写成 `airymaxrt --probe` 会让提示在用户机器上直接失败。
 const NON_TTY_HINT: &str =
-    "无交互终端不支持对话渲染；存活探针：airymaxrt --probe；环境诊断：airymaxrt doctor";
+    "无交互终端不支持对话渲染；存活探针：agentrt-tui --probe；环境诊断：airymaxrt doctor";
 
 /// AgentRT Terminal User Interface
 #[derive(Parser)]
@@ -763,8 +765,9 @@ mod tests {
 
     #[test]
     fn non_tty_hint_references_real_commands() {
-        assert!(NON_TTY_HINT.contains("airymaxrt --probe"));
+        assert!(NON_TTY_HINT.contains("agentrt-tui --probe"));
         assert!(NON_TTY_HINT.contains("airymaxrt doctor"));
+        assert!(!NON_TTY_HINT.contains("airymaxrt --probe"));
         assert!(!NON_TTY_HINT.contains("airy chat"));
     }
 
