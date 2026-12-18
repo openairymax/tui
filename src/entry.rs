@@ -97,11 +97,9 @@ fn default_gateway_url() -> String {
 /// AIRY_GATEWAY_URL，此前 TUI 只认 AGENTRT_ 前缀，用户在部署侧做的覆盖会被
 /// 静默丢弃，最终连到端口文件里的缺省地址。
 fn pick_gateway(cli: Option<String>, env_alias: Option<String>) -> String {
-    for candidate in [cli, env_alias] {
-        if let Some(v) = candidate {
-            if !v.trim().is_empty() {
-                return v;
-            }
+    for v in [cli, env_alias].into_iter().flatten() {
+        if !v.trim().is_empty() {
+            return v;
         }
     }
     default_gateway_url()
