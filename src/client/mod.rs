@@ -128,7 +128,12 @@ impl GatewayClient {
     /// `gccp_answers` 为 GCCP 两段式交互第二段的用户答案 JSON（可 None；
     /// 第一段 think.process 返回 gccp_need_interaction 后，客户端展示问题、
     /// 收集答案并以本参数重发同一 prompt 完成澄清闭环）。
-    // 公开 API 签名稳定优先（WS-1 冻结）：7 个业务参数为 gateway params
+    ///
+    /// `mode` 为客户端显式声明的执行模式（可 None=auto 交服务端裁决）：
+    /// GCCP 提问/流程图生成/修订/蒸馏等纯文本生成辅助轮必须声明 "chat"——
+    /// 这些轮 prompt 长（含系统指令与上下文），auto 裁决按长目标判 task，
+    /// 未确认门禁直接回 needs_intent，本轮永远拿不到 LLM 文本。
+    // 公开 API 签名稳定优先（WS-1 冻结）：业务参数为 gateway params
     // 的显式形态，压缩为参数结构体会破坏既有全部调用点。
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
@@ -136,6 +141,7 @@ impl GatewayClient {
         prompt: &str,
         agent_file: &str,
         model: Option<&str>,
+        mode: Option<&str>,
         session_id: Option<&str>,
         agent: Option<serde_json::Value>,
         history: Option<serde_json::Value>,
@@ -153,6 +159,11 @@ impl GatewayClient {
         if let Some(m) = model {
             if !m.is_empty() {
                 params["model"] = serde_json::Value::String(m.to_string());
+            }
+        }
+        if let Some(md) = mode {
+            if !md.is_empty() {
+                params["mode"] = serde_json::Value::String(md.to_string());
             }
         }
         if let Some(sid) = session_id {
@@ -281,8 +292,17 @@ impl GatewayClient {
         let mode = text_of("mode");
         let mode_reason = text_of("mode_reason");
         let plan_unavailable = text_of("plan_unavailable");
-        let needs_intent = result.get("needs_intent").cloned();
-        let needs_criteria = result.get("needs_criteria").cloned();
+        // 同步面门禁转译（与 stream.rs 的 task_state 帧同一语义）：task.submit
+        // 的 needs_intent/needs_criteria 门禁对象即 result 本体（status 标记），
+        // 不存在独立同名键——漏转译会把门禁静默吞成空回复。
+        let needs_intent = result
+            .get("needs_intent")
+            .cloned()
+            .or_else(|| (status.as_deref() == Some("needs_intent")).then(|| result.clone()));
+        let needs_criteria = result.get("needs_criteria").cloned().or_else(|| {
+            (status.as_deref() == Some(agentrt_rs::run_stream::gen::AIRY_RS_STATE_NEEDS_CRITERIA))
+                .then(|| result.clone())
+        });
         let verification = result.get("verification").cloned();
         let stop_reason = text_of("stop_reason");
 

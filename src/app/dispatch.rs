@@ -7,6 +7,21 @@
 
 use super::*;
 
+/// 同步辅助轮的模式声明：GCCP 提问、GRAD 生成/修订、技能蒸馏都是纯 LLM
+/// 文本生成轮，prompt 长（含系统指令与上下文），统一入口 auto 裁决会按
+/// 长目标判 task、被未确认门禁拦回 needs_intent——本轮永远拿不到文本。
+/// 显式声明 chat 走服务端「显式声明优先」规则；其余轮保持 auto，与
+/// 流式轮同源，模式裁决权仍在服务端。
+fn sync_round_mode(kind: &PendingKind) -> Option<&'static str> {
+    match kind {
+        PendingKind::AskGccp { .. }
+        | PendingKind::GradPlan
+        | PendingKind::GradConfirm { confirmed: false }
+        | PendingKind::Distill => Some("chat"),
+        _ => None,
+    }
+}
+
 impl App {
     /// 分派一个后台 LLM 请求：已连接直接发起；未连接先检查连接，通过后继续。
     pub(super) fn dispatch(&mut self, kind: PendingKind, prompt: &str) {
@@ -70,6 +85,7 @@ impl App {
         let session_id = self.ensure_conv();
         let sid_for_task = session_id.clone();
         let prompt_len = prompt.len();
+        let mode = sync_round_mode(&kind);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let r = gateway
@@ -77,6 +93,7 @@ impl App {
                     &prompt,
                     &agent_file,
                     model.as_deref(),
+                    mode,
                     Some(&sid_for_task),
                     agent,
                     history,
@@ -86,10 +103,11 @@ impl App {
             let _ = tx.send(PendingOutcome::Run(r));
         });
         log::info!(
-            "start_pending: 后台请求已发起（session={}，prompt_len={}，kind={:?}）",
+            "start_pending: 后台请求已发起（session={}，prompt_len={}，kind={:?}，mode={}）",
             session_id,
             prompt_len,
-            kind
+            kind,
+            mode.unwrap_or("auto")
         );
         self.begin_busy();
         self.set_task_control(TaskControl::Running);
@@ -419,4 +437,36 @@ impl App {
     }
 
     /* ==================== 多会话 tab（2026-08-21） ==================== */
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_helper_rounds_declare_chat() {
+        // 纯文本生成轮必须显式 chat，否则长 prompt 被 auto 裁成 task 拦回
+        assert_eq!(sync_round_mode(&PendingKind::AskGccp { round: 1 }), Some("chat"));
+        assert_eq!(sync_round_mode(&PendingKind::GradPlan), Some("chat"));
+        assert_eq!(
+            sync_round_mode(&PendingKind::GradConfirm { confirmed: false }),
+            Some("chat")
+        );
+        assert_eq!(sync_round_mode(&PendingKind::Distill), Some("chat"));
+    }
+
+    #[test]
+    fn task_rounds_stay_on_auto() {
+        // 对话轮与已确认执行轮的模式裁决权留在服务端统一入口
+        let chat = PendingKind::ChatRound {
+            input: "x".into(),
+        };
+        assert_eq!(sync_round_mode(&chat), None);
+        let run = PendingKind::GradConfirm { confirmed: true };
+        assert_eq!(sync_round_mode(&run), None);
+        let stream = PendingKind::StreamRound {
+            input: "x".into(),
+        };
+        assert_eq!(sync_round_mode(&stream), None);
+    }
 }

@@ -136,6 +136,45 @@ async fn approve_5xx_is_not_reported_as_refusal() {
 }
 
 #[tokio::test]
+async fn submit_declared_mode_reaches_params() {
+    // 同步辅助轮（GCCP 提问/GRAD 生成）显式声明 chat：长 prompt 在统一入口
+    // 会被 auto 裁成 task 并被门禁拦回，模式必须原样进 params。
+    let (url, req) = spawn_http_once(
+        "200 OK",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"response":"q"}}"#,
+    );
+    let client = GatewayClient::new(&url).expect("client 构造");
+    let r = client
+        .send_message("prompt", "default", None, Some("chat"), None, None, None, None)
+        .await
+        .expect("2xx 应成功");
+    assert_eq!(r.response, "q");
+    let wire = req.lock().unwrap().clone().unwrap_or_default();
+    assert!(wire.contains("\"method\":\"task.submit\""), "方法名: {wire}");
+    assert!(wire.contains("\"mode\":\"chat\""), "声明模式: {wire}");
+}
+
+#[tokio::test]
+async fn submit_gate_frame_becomes_needs_intent() {
+    // daemon 的 needs_intent 门禁对象即 result 本体（status 标记），不存在
+    // 独立同名键；同步面必须与流式面 task_state 帧同一转译，否则门禁被
+    // 静默吞成空回复。
+    let (url, _req) = spawn_http_once(
+        "200 OK",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"status":"needs_intent","task_id":"task-9-1","mode":"task","message":"goal not confirmed","gccp_missing":["goal"]}}"#,
+    );
+    let client = GatewayClient::new(&url).expect("client 构造");
+    let r = client
+        .send_message("goal", "default", None, None, None, None, None, None)
+        .await
+        .expect("门禁帧不是错误");
+    assert_eq!(r.status.as_deref(), Some("needs_intent"));
+    let intent = r.needs_intent.expect("status 门禁应转译为 needs_intent");
+    assert_eq!(intent["gccp_missing"][0], "goal");
+    assert!(r.response.is_empty(), "门禁轮零引擎，正文应为空");
+}
+
+#[tokio::test]
 async fn approval_error_node_keeps_best_effort() {
     // 对照面：网关明确答复 error 节点（如 request_id 已决议）仍按尽力而为
     // 降级，不把审批竞态升级成对话中断。
