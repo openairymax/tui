@@ -275,8 +275,9 @@ impl App {
 
     /// 发起任务执行轮事件流请求（C-15 统一入口：task.submit_stream）。
     ///
-    /// 用户在 GRAD 阶段确认后进入执行：携带 `mode="task"` 与
-    /// `gccp_confirmed=true` 通过服务端目标门禁，计划/子目标/状态迁移经
+    /// 用户在 GRAD 阶段确认后进入执行：仅携带 `gccp_confirmed=true`，
+    /// 模式由服务端按统一入口裁决（客户端不自行声明 task，避免在无结构化
+    /// 判据时触发显式 task 判据门禁）；计划/子目标/状态迁移经
     /// plan/step/task_state 事件渲染（不再依赖正文 [MODE:TASK] 标记）。
     pub(super) fn start_run_stream_pending(
         &mut self,
@@ -309,7 +310,7 @@ impl App {
                     history,
                     gccp_answers.as_deref(),
                     None,
-                    Some("task"),
+                    None,
                     true,
                     |chunk| {
                         let _ = stream_tx.send(chunk.to_string());
