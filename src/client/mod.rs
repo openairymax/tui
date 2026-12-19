@@ -14,12 +14,13 @@
 //   - hall：hall.* 读侧 RPC + hall.watch 长连接
 //   - types：wire → Rust 反序列化契约
 //
-// 传输层分工：agentrt-rs 协议客户端是流式执行轮的唯一通道（端点与 v1
-// 信封不在此重写）；reqwest 仅承担本文件的 JSON-RPC 直发与 SSE 长连接。
+// 传输层分工：agentrt-rs 协议客户端是流式执行轮与一元 JSON-RPC 的唯一通道
+// （信封构造、端点与直发均不在 TUI 重写，X1-29a 退役目标）；reqwest 仅承担
+// 健康探针与 hall.watch 长连接。
 
 use anyhow::{Context, Result};
 use log::{debug, error, info};
-use reqwest::{Client as HttpClient, StatusCode};
+use reqwest::Client as HttpClient;
 use std::time::{Duration, Instant};
 
 mod approval;
@@ -35,19 +36,6 @@ mod tests_rpc;
 pub use stream::Unavailable;
 pub use types::*;
 
-/// 构造 JSON-RPC 2.0 信封——全客户端唯一的 `"jsonrpc"` 字面量（X1-29a）。
-///
-/// 信封形态是与 gateway 的线格式契约：只有这一处可以写版本串，其余调用点
-/// 一律经本函数组装，形态变更时不必在各业务方法里逐处搜索。
-fn rpc_envelope(id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    })
-}
-
 /// Gateway API client for the TUI application.
 ///
 /// reqwest::Client 内部为 Arc 连接池，Clone 成本低；后台任务需要
@@ -56,8 +44,8 @@ fn rpc_envelope(id: i64, method: &str, params: serde_json::Value) -> serde_json:
 pub struct GatewayClient {
     base_url: String,
     http: HttpClient,
-    /// 协议客户端（agentrt-rs）：流式执行轮的传输与事件解码唯一通道，
-    /// TUI 不自带 wire 常量与 SSE 解码实现。
+    /// 协议客户端（agentrt-rs）：一元 JSON-RPC 与流式执行轮的传输/解码
+    /// 唯一通道，TUI 不自带 wire 常量与 JSON-RPC 信封、SSE 解码实现。
     rs: agentrt_rs::Client,
 }
 
@@ -72,26 +60,22 @@ impl GatewayClient {
             .context("Failed to create HTTP client")?;
         let rs = agentrt_rs::client::ClientBuilder::new(&base_url)
             .user_agent(&ua)
+            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to create protocol client: {e}"))?;
 
         Ok(Self { base_url, http, rs })
     }
 
-    /// gateway 的 JSON-RPC 根端点（所有直发调用的唯一入口地址）。
-    fn rpc_url(&self) -> String {
-        format!("{}/", self.base_url)
-    }
-
-    /// POST 一个 JSON-RPC 请求，返回（HTTP 状态, 响应体）。
+    /// POST 一个一元 JSON-RPC 请求，返回（HTTP 状态码, 原始响应体）。
     ///
-    /// 状态判定交给调用方，但调用方必须先拿到真实状态：网关 5xx 返回非
-    /// JSON 错误页时，直接解析 body 只会得到「Failed to parse」，把上游
-    /// 故障误报成协议错误，误导排障方向。
-    async fn post_rpc(&self, request: &serde_json::Value) -> Result<(StatusCode, String)> {
-        let resp = self.http.post(self.rpc_url()).json(request).send().await?;
-        let status = resp.status();
-        Ok((status, resp.text().await?))
+    /// 信封构造与直发由 agentrt-rs 协议客户端统一承载（X1-29a）：TUI 不再
+    /// 自持信封版本串与第二套发送逻辑。状态判定仍交给调用方：
+    /// 网关 5xx 返回非 JSON 错误页时，先拿到真实状态码才能把上游故障报成
+    /// 传输错误，而不是「Failed to parse」这类误导排障方向的协议错误。
+    async fn post_rpc(&self, method: &str, params: serde_json::Value) -> Result<(u16, String)> {
+        let reply = self.rs.rpc_call(method, params).await?;
+        Ok((reply.status, reply.body))
     }
 
     pub async fn health_check(&self) -> Result<HealthResponse> {
@@ -149,7 +133,6 @@ impl GatewayClient {
     ) -> Result<RunResponse> {
         // gateway 采用 JSON-RPC（POST /），method=task.submit：与 CLI 同一
         // 提交面，任务身份与终态由服务端统一产生
-        let url = self.rpc_url();
         let mut params = serde_json::json!({
             "goal": prompt,
             "prompt": prompt,
@@ -185,28 +168,26 @@ impl GatewayClient {
                 params["gccp_answers"] = serde_json::Value::String(a.to_string());
             }
         }
-        let request = rpc_envelope(1, "task.submit", params);
-
         let start = Instant::now();
         info!(
-            "POST {} (prompt_len={}, session={})",
-            url,
+            "POST {}/ (prompt_len={}, session={})",
+            self.base_url,
             prompt.len(),
             session_id.unwrap_or("(网关生成)")
         );
-        let (status, body) = self.post_rpc(&request).await?;
+        let (status, body) = self.post_rpc("task.submit", params).await?;
         let elapsed = start.elapsed();
 
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             error!(
                 "← task/submit FAILED: HTTP {} ({}ms) → {}",
-                status.as_u16(),
+                status,
                 elapsed.as_millis(),
                 body
             );
             // 2.3.4：完整 body 可能含 daemon 内部细节（路径/panic/响应原文），
             // 已写入日志（上方 error!）。界面错误链只保留状态码，body 不上屏。
-            anyhow::bail!("Gateway error (HTTP {})", status.as_u16());
+            anyhow::bail!("Gateway error (HTTP {})", status);
         }
 
         // 解析 JSON-RPC：优先 result，出错时透出 error.message
@@ -348,10 +329,9 @@ impl GatewayClient {
     /// 原请求返回 -32800 "Request cancelled by user"。
     pub async fn cancel_session(&self, session_id: &str) -> Result<()> {
         let params = serde_json::json!({ "session_id": session_id });
-        let request = rpc_envelope(2, "agent.cancel", params);
-        let (status, body) = self.post_rpc(&request).await?;
-        if !status.is_success() {
-            anyhow::bail!("agent.cancel HTTP {}: {}", status.as_u16(), body);
+        let (status, body) = self.post_rpc("agent.cancel", params).await?;
+        if !(200..300).contains(&status) {
+            anyhow::bail!("agent.cancel HTTP {}: {}", status, body);
         }
         let json: serde_json::Value =
             serde_json::from_str(&body).context("Failed to parse cancel response")?;
@@ -381,11 +361,10 @@ impl GatewayClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let request = rpc_envelope(0, method, params);
-        let (status, body) = self.post_rpc(&request).await?;
-        if !status.is_success() {
-            error!("{}: HTTP {} → {}", method, status.as_u16(), body);
-            anyhow::bail!("{}: HTTP {}", method, status.as_u16());
+        let (status, body) = self.post_rpc(method, params).await?;
+        if !(200..300).contains(&status) {
+            error!("{}: HTTP {} → {}", method, status, body);
+            anyhow::bail!("{}: HTTP {}", method, status);
         }
         let json: serde_json::Value =
             serde_json::from_str(&body).context("Failed to parse JSON-RPC response")?;

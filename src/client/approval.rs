@@ -13,7 +13,6 @@
 use anyhow::{Context, Result};
 use log::{debug, error, info};
 
-use super::rpc_envelope;
 use super::GatewayClient;
 use super::PendingApproval;
 
@@ -24,11 +23,10 @@ impl GatewayClient {
     /// tool_d.pending 的 result（内嵌 JSON 字符串或 {"pending":[...]}），此处
     /// 兼容两种形态；查询失败返回空列表（不阻断对话，审批交互尽力而为）。
     pub async fn list_pending_approvals(&self) -> Result<Vec<PendingApproval>> {
-        let request = rpc_envelope(3, "tool.pending", serde_json::json!({}));
-        let (status, body) = self.post_rpc(&request).await?;
-        if !status.is_success() {
-            error!("tool.pending: HTTP {} → {}", status.as_u16(), body);
-            anyhow::bail!("tool.pending: HTTP {}", status.as_u16());
+        let (status, body) = self.post_rpc("tool.pending", serde_json::json!({})).await?;
+        if !(200..300).contains(&status) {
+            error!("tool.pending: HTTP {} → {}", status, body);
+            anyhow::bail!("tool.pending: HTTP {}", status);
         }
         let json: serde_json::Value =
             serde_json::from_str(&body).context("Failed to parse pending approvals response")?;
@@ -73,15 +71,15 @@ impl GatewayClient {
     /// `decision` ∈ {"allow", "always", "deny"}。成功返回 true；
     /// gateway 返回 error（如 request_id 已决议/不存在）时返回 false。
     pub async fn resolve_approval(&self, request_id: &str, decision: &str) -> Result<bool> {
-        let request = rpc_envelope(
-            4,
-            "tool.approve",
-            serde_json::json!({ "request_id": request_id, "decision": decision }),
-        );
-        let (status, body) = self.post_rpc(&request).await?;
-        if !status.is_success() {
-            error!("tool.approve: HTTP {} → {}", status.as_u16(), body);
-            anyhow::bail!("tool.approve: HTTP {}", status.as_u16());
+        let (status, body) = self
+            .post_rpc(
+                "tool.approve",
+                serde_json::json!({ "request_id": request_id, "decision": decision }),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            error!("tool.approve: HTTP {} → {}", status, body);
+            anyhow::bail!("tool.approve: HTTP {}", status);
         }
         let json: serde_json::Value =
             serde_json::from_str(&body).context("Failed to parse approve response")?;
