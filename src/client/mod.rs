@@ -136,10 +136,41 @@ impl GatewayClient {
         history: Option<serde_json::Value>,
         gccp_answers: Option<&str>,
     ) -> Result<RunResponse> {
+        self.send_message_goal(
+            prompt,
+            None,
+            agent_file,
+            model,
+            mode,
+            session_id,
+            agent,
+            history,
+            gccp_answers,
+        )
+        .await
+    }
+
+    /// 与 `send_message` 相同，但将服务端模式裁决用的 `goal` 与发送给模型的
+    /// 增强 `prompt` 分离：`goal` 缺省回落到 `prompt`（C-15 服务端裁决只应
+    /// 看到用户原始目标，不能把系统上下文样板误判成长任务/操作动词）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_message_goal(
+        &self,
+        prompt: &str,
+        goal: Option<&str>,
+        agent_file: &str,
+        model: Option<&str>,
+        mode: Option<&str>,
+        session_id: Option<&str>,
+        agent: Option<serde_json::Value>,
+        history: Option<serde_json::Value>,
+        gccp_answers: Option<&str>,
+    ) -> Result<RunResponse> {
         // gateway 采用 JSON-RPC（POST /），method=task.submit：与 CLI 同一
         // 提交面，任务身份与终态由服务端统一产生
+        let goal = goal.filter(|g| !g.trim().is_empty()).unwrap_or(prompt);
         let mut params = serde_json::json!({
-            "goal": prompt,
+            "goal": goal,
             "prompt": prompt,
             "agent_file": agent_file,
             "client": "tui",

@@ -77,7 +77,8 @@ impl GatewayClient {
     /// （error 事件 code/message）以 Err 呈现，原始 JSON 不上屏。
     ///
     /// `params` 透传语义与 send_message 一致（prompt/agent_file/model/
-    /// session_id/agent/messages/gccp_answers）；`goal` 取 prompt。
+    /// session_id/agent/messages/gccp_answers）；`goal` 取原始用户目标，
+    /// 缺省回落到 prompt（增强上下文 prompt 不参与服务端模式裁决）。
     ///
     /// `resume_token`（C-14-07）：预算暂停后的断点续跑。携带时不再重放
     /// 历史——prompt/messages 均不下发，引擎按令牌内的步骤摘要与剩余目标
@@ -113,11 +114,55 @@ impl GatewayClient {
         F: FnMut(&str),
         E: FnMut(&str),
     {
+        self.run_task_stream_goal(
+            None,
+            prompt,
+            agent_file,
+            model,
+            session_id,
+            agent,
+            messages,
+            gccp_answers,
+            resume_token,
+            declared_mode,
+            success_criteria,
+            confirmed,
+            on_text,
+            on_tool,
+        )
+        .await
+    }
+
+    /// 与 `run_task_stream_turn` 相同，但允许把服务端模式裁决用的 `goal`
+    /// 与送给模型的增强 `prompt` 分离（C-15：原始用户目标才参与裁决）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_task_stream_goal<F, E>(
+        &self,
+        goal: Option<&str>,
+        prompt: &str,
+        agent_file: &str,
+        model: Option<&str>,
+        session_id: &str,
+        agent: Option<serde_json::Value>,
+        messages: Option<serde_json::Value>,
+        gccp_answers: Option<&str>,
+        resume_token: Option<&str>,
+        declared_mode: Option<&str>,
+        success_criteria: Option<&str>,
+        confirmed: bool,
+        on_text: F,
+        on_tool: E,
+    ) -> Result<RunResponse>
+    where
+        F: FnMut(&str),
+        E: FnMut(&str),
+    {
         self.stream_turn(
             METHOD_TASK_SUBMIT_STREAM,
             declared_mode,
             success_criteria,
             confirmed,
+            goal,
             prompt,
             agent_file,
             model,
@@ -139,6 +184,7 @@ impl GatewayClient {
         declared_mode: Option<&str>,
         success_criteria: Option<&str>,
         confirmed: bool,
+        goal: Option<&str>,
         prompt: &str,
         agent_file: &str,
         model: Option<&str>,
@@ -162,10 +208,11 @@ impl GatewayClient {
             params["prompt"] = serde_json::Value::String(prompt.to_string());
         }
         if method == METHOD_TASK_SUBMIT_STREAM {
-            // 统一入口：goal 为任务目标（daemon 优先读 goal，其次历史/prompt）；
+            // 统一入口：goal 为原始用户目标（daemon 优先读 goal，其次历史/prompt）；
             // 未确认时绝不携带 gccp_confirmed（门禁只在用户确认后放行）
-            if !prompt.is_empty() {
-                params["goal"] = serde_json::Value::String(prompt.to_string());
+            let goal = goal.filter(|g| !g.trim().is_empty()).unwrap_or(prompt);
+            if !goal.is_empty() {
+                params["goal"] = serde_json::Value::String(goal.to_string());
             }
             if let Some(m) = declared_mode {
                 params["mode"] = serde_json::Value::String(m.to_string());

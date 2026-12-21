@@ -85,14 +85,20 @@ impl App {
         let sid_for_task = session_id.clone();
         let prompt_len = prompt.len();
         let text_only = is_text_round(&kind);
+        // 模式裁决只应看到用户原始目标，不能把增强 prompt 当作 goal
+        let goal = match &kind {
+            PendingKind::ChatRound { input } if !input.trim().is_empty() => Some(input.clone()),
+            _ => None,
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let r = if text_only {
                 gateway.complete_text(&prompt, model.as_deref()).await
             } else {
                 gateway
-                    .send_message(
+                    .send_message_goal(
                         &prompt,
+                        goal.as_deref(),
                         &agent_file,
                         model.as_deref(),
                         None,
@@ -130,7 +136,8 @@ impl App {
     /// 目标确认后带确认重新提交。
     ///
     /// `messages` 为完整对话历史（OpenAI messages 数组，末条 user 为
-    /// 增强后 prompt）；prompt 取末条 user content，随 params.goal 透传。
+    /// 增强后 prompt）；prompt 取末条 user content 作为模型输入，params.goal
+    /// 取原始用户目标（增强上下文不参与服务端 chat/task 裁决）。
     ///
     /// `resume`（C-14-07）：预算暂停后的断点续跑令牌。Some 时不携带历史
     /// （messages 为 None），引擎按令牌内的步骤摘要续跑，不整轮重放。
@@ -163,6 +170,17 @@ impl App {
             .to_string();
         // 续跑是已确认任务的继续执行；新对话轮不带 gccp_confirmed
         let confirmed = resume.is_some();
+        // 模式裁决只应看到用户原始目标；增强 prompt 仅供模型上下文
+        let goal = if messages.is_some() {
+            match &kind {
+                PendingKind::StreamRound { input } if !input.trim().is_empty() => {
+                    Some(input.clone())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // 流式通道：tokio 任务把事件帧转译后的文本增量送进 mpsc，主循环
         // poll_pending 消费；工具/思考/错误事件走独立通道渲染
         let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -171,7 +189,8 @@ impl App {
         let sid_for_task = session_id.clone();
         let task = tokio::spawn(async move {
             let result = gateway
-                .run_task_stream_turn(
+                .run_task_stream_goal(
+                    goal.as_deref(),
                     &prompt,
                     &agent_file,
                     model.as_deref(),

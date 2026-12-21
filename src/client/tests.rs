@@ -714,6 +714,62 @@ async fn task_turn_consumes_plan_step_and_task_state() {
 }
 
 #[tokio::test]
+async fn task_turn_separates_goal_from_context_prompt() {
+    // C-15 回归：服务端按 goal 裁决 chat/task；增强上下文 prompt 不能
+    // 作为 goal 透传，否则普通对话会被长文本/上下文样板误判为任务集。
+    let body = [
+        frame_bytes(&frame_envelope(
+            gen::AIRY_RS_TYPE_RUN_START,
+            0,
+            serde_json::json!({
+                gen::AIRY_RS_K_TASK_ID: "task-3",
+                gen::AIRY_RS_K_MODE: "chat",
+                gen::AIRY_RS_K_MODE_REASON: "rule:short_goal",
+            }),
+        )),
+        frame_bytes(&frame_envelope(
+            gen::AIRY_RS_TYPE_MESSAGE,
+            1,
+            serde_json::json!({ gen::AIRY_RS_K_CONTENT: "你好" }),
+        )),
+        frame_bytes(&frame_envelope(
+            gen::AIRY_RS_TYPE_RUN_END,
+            2,
+            serde_json::json!({ gen::AIRY_RS_K_STATUS: "completed" }),
+        )),
+    ]
+    .concat();
+    let (url, request) = spawn_sse_server_capture(vec![body]);
+    let client = GatewayClient::new(&url).expect("client 构造");
+    let result = client
+        .run_task_stream_goal(
+            Some("你好"),
+            "你是 AirymaxRT 智能体运行底座的助手",
+            "agents/main.agent.yaml",
+            None,
+            "sess_t15_goal",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            |_c| {},
+            |_e| {},
+        )
+        .await
+        .expect("对话轮回放应成功");
+    assert_eq!(result.mode.as_deref(), Some("chat"));
+    let req = request.lock().unwrap().clone().expect("应捕获请求原文");
+    assert!(req.contains("\"goal\":\"你好\""), "goal 必须只含原始用户输入: {req}");
+    assert!(
+        req.contains("\"prompt\":\"你是 AirymaxRT 智能体运行底座的助手\""),
+        "增强 prompt 仍须透传给模型: {req}"
+    );
+}
+
+#[tokio::test]
 async fn task_turn_needs_intent_is_not_an_error() {
     // C-15：GCCP 门禁——needs_intent 帧（零引擎/零工具调用）不是错误：
     // 结果为 Ok、正文为空、门禁对象随结果回传，供上层进入目标确认。
