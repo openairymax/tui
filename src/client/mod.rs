@@ -9,6 +9,7 @@
 // `impl GatewayClient` 分散在子模块，子模块以 `use super::*` 继承本模块
 // 的类型与私有字段，外部路径仍为 crate::client。分层如下：
 //   - 本模块：连接构造、健康探针、同步 task.submit、取消、通用 rpc_call（传输骨架）
+//   - complete：llm.complete 纯文本辅助轮（无工具、无任务台账）
 //   - approval：tool.pending / tool.approve（尽力而为语义）
 //   - stream：agent.run_stream 事件消费 + SSE 缓冲边界
 //   - hall：hall.* 读侧 RPC + hall.watch 长连接
@@ -24,6 +25,7 @@ use reqwest::Client as HttpClient;
 use std::time::{Duration, Instant};
 
 mod approval;
+mod complete;
 mod hall;
 mod stream;
 mod types;
@@ -117,10 +119,9 @@ impl GatewayClient {
     /// 第一段 think.process 返回 gccp_need_interaction 后，客户端展示问题、
     /// 收集答案并以本参数重发同一 prompt 完成澄清闭环）。
     ///
-    /// `mode` 为客户端显式声明的执行模式（可 None=auto 交服务端裁决）：
-    /// GCCP 提问/流程图生成/修订/蒸馏等纯文本生成辅助轮必须声明 "chat"——
-    /// 这些轮 prompt 长（含系统指令与上下文），auto 裁决按长目标判 task，
-    /// 未确认门禁直接回 needs_intent，本轮永远拿不到 LLM 文本。
+    /// `mode` 为客户端显式声明的执行模式（可 None=auto 交服务端裁决）。
+    /// 纯文本生成辅助轮（GCCP/GRAD/蒸馏）不经过本接口，统一走
+    /// `complete_text`（llm.complete），避免工具与任务台账副作用。
     // 公开 API 签名稳定优先（WS-1 冻结）：业务参数为 gateway params
     // 的显式形态，压缩为参数结构体会破坏既有全部调用点。
     #[allow(clippy::too_many_arguments)]

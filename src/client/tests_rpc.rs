@@ -136,9 +136,34 @@ async fn approve_5xx_is_not_reported_as_refusal() {
 }
 
 #[tokio::test]
+async fn complete_text_maps_content_and_usage() {
+    // 纯文本辅助轮走 llm.complete：单条 user 消息、无 tools 字段、无任务参数，
+    // 返回文本与 usage 映射进 RunResponse（与 task.submit 面分离）。
+    let (url, req) = spawn_http_once(
+        "200 OK",
+        r#"{"jsonrpc":"2.0","id":0,"result":{"choices":[{"role":"assistant","content":"[GRAD]ok"}],"total_tokens":42,"usage":{"prompt_tokens":30,"completion_tokens":12,"total_tokens":42},"cost_usd":0.001}}"#,
+    );
+    let client = GatewayClient::new(&url).expect("client 构造");
+    let r = client
+        .complete_text("prompt", Some("qwen3-0.6b"))
+        .await
+        .expect("2xx 应成功");
+    assert_eq!(r.response, "[GRAD]ok");
+    assert_eq!(r.tokens_used, Some(42));
+    assert_eq!(r.usage.expect("usage 应解析").total, 42);
+    assert_eq!(r.cost_usd, Some(0.001));
+    assert!(r.task_id.is_none(), "辅助轮不产生任务身份");
+    let wire = req.lock().unwrap().clone().unwrap_or_default();
+    assert!(wire.contains("\"method\":\"llm.complete\""), "方法名: {wire}");
+    assert!(wire.contains("\"role\":\"user\""), "消息角色: {wire}");
+    assert!(wire.contains("\"model\":\"qwen3-0.6b\""), "模型透传: {wire}");
+    assert!(!wire.contains("\"tools\""), "不得携带工具目录: {wire}");
+    assert!(!wire.contains("\"mode\""), "不得携带任务模式: {wire}");
+}
+
+#[tokio::test]
 async fn submit_declared_mode_reaches_params() {
-    // 同步辅助轮（GCCP 提问/GRAD 生成）显式声明 chat：长 prompt 在统一入口
-    // 会被 auto 裁成 task 并被门禁拦回，模式必须原样进 params。
+    // task.submit 的 mode 字段透传契约保留（非辅助轮之外的显式声明场景）。
     let (url, req) = spawn_http_once(
         "200 OK",
         r#"{"jsonrpc":"2.0","id":1,"result":{"response":"q"}}"#,

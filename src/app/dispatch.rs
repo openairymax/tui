@@ -7,19 +7,18 @@
 
 use super::*;
 
-/// 同步辅助轮的模式声明：GCCP 提问、GRAD 生成/修订、技能蒸馏都是纯 LLM
-/// 文本生成轮，prompt 长（含系统指令与上下文），统一入口 auto 裁决会按
-/// 长目标判 task、被未确认门禁拦回 needs_intent——本轮永远拿不到文本。
-/// 显式声明 chat 走服务端「显式声明优先」规则；其余轮保持 auto，与
-/// 流式轮同源，模式裁决权仍在服务端。
-fn sync_round_mode(kind: &PendingKind) -> Option<&'static str> {
-    match kind {
+/// 纯文本辅助轮判定：GCCP 提问、GRAD 生成/修订、技能蒸馏只消费模型文本。
+/// 这些轮走 llm.complete（无工具目录、无任务台账）；经 task.submit 进入
+/// agent_d 会暴露工具，弱模型会把提示词当任务执行并改写文件，导致本轮
+/// 拿不到 GRAD 判据块。
+fn is_text_round(kind: &PendingKind) -> bool {
+    matches!(
+        kind,
         PendingKind::AskGccp { .. }
-        | PendingKind::GradPlan
-        | PendingKind::GradConfirm { confirmed: false }
-        | PendingKind::Distill => Some("chat"),
-        _ => None,
-    }
+            | PendingKind::GradPlan
+            | PendingKind::GradConfirm { confirmed: false }
+            | PendingKind::Distill
+    )
 }
 
 impl App {
@@ -85,29 +84,33 @@ impl App {
         let session_id = self.ensure_conv();
         let sid_for_task = session_id.clone();
         let prompt_len = prompt.len();
-        let mode = sync_round_mode(&kind);
+        let text_only = is_text_round(&kind);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let r = gateway
-                .send_message(
-                    &prompt,
-                    &agent_file,
-                    model.as_deref(),
-                    mode,
-                    Some(&sid_for_task),
-                    agent,
-                    history,
-                    gccp_answers.as_deref(),
-                )
-                .await;
+            let r = if text_only {
+                gateway.complete_text(&prompt, model.as_deref()).await
+            } else {
+                gateway
+                    .send_message(
+                        &prompt,
+                        &agent_file,
+                        model.as_deref(),
+                        None,
+                        Some(&sid_for_task),
+                        agent,
+                        history,
+                        gccp_answers.as_deref(),
+                    )
+                    .await
+            };
             let _ = tx.send(PendingOutcome::Run(r));
         });
         log::info!(
-            "start_pending: 后台请求已发起（session={}，prompt_len={}，kind={:?}，mode={}）",
+            "start_pending: 后台请求已发起（session={}，prompt_len={}，kind={:?}，text_only={}）",
             session_id,
             prompt_len,
             kind,
-            mode.unwrap_or("auto")
+            text_only
         );
         self.begin_busy();
         self.set_task_control(TaskControl::Running);
@@ -449,29 +452,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_helper_rounds_declare_chat() {
-        // 纯文本生成轮必须显式 chat，否则长 prompt 被 auto 裁成 task 拦回
-        assert_eq!(sync_round_mode(&PendingKind::AskGccp { round: 1 }), Some("chat"));
-        assert_eq!(sync_round_mode(&PendingKind::GradPlan), Some("chat"));
-        assert_eq!(
-            sync_round_mode(&PendingKind::GradConfirm { confirmed: false }),
-            Some("chat")
-        );
-        assert_eq!(sync_round_mode(&PendingKind::Distill), Some("chat"));
+    fn text_helper_rounds_use_complete() {
+        // 纯文本生成轮走 llm.complete：无工具、无任务台账副作用
+        assert!(is_text_round(&PendingKind::AskGccp { round: 1 }));
+        assert!(is_text_round(&PendingKind::GradPlan));
+        assert!(is_text_round(&PendingKind::GradConfirm { confirmed: false }));
+        assert!(is_text_round(&PendingKind::Distill));
     }
 
     #[test]
-    fn task_rounds_stay_on_auto() {
-        // 对话轮与已确认执行轮的模式裁决权留在服务端统一入口
+    fn task_rounds_keep_task_submit() {
+        // 对话轮与已确认执行轮留 task.submit，模式裁决权在服务端
         let chat = PendingKind::ChatRound {
             input: "x".into(),
         };
-        assert_eq!(sync_round_mode(&chat), None);
+        assert!(!is_text_round(&chat));
         let run = PendingKind::GradConfirm { confirmed: true };
-        assert_eq!(sync_round_mode(&run), None);
+        assert!(!is_text_round(&run));
         let stream = PendingKind::StreamRound {
             input: "x".into(),
         };
-        assert_eq!(sync_round_mode(&stream), None);
+        assert!(!is_text_round(&stream));
     }
 }
