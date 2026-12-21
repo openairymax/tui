@@ -387,7 +387,7 @@ fn patch_lines(original: &str, idx: usize, row: &ModelRow, think: &ThinkCfg) -> 
             .collect();
         for (k, v) in row_pairs(row) {
             if !existing.contains(&k.to_string()) {
-                block.push(format!("    {}: {}", k, yaml_scalar(v)));
+                block.push(format!("    {}: {}", k, yaml_scalar(&v)));
             }
         }
         out.extend(block);
@@ -448,7 +448,7 @@ fn append_model_block(out: &mut Vec<String>, row: &ModelRow) {
     }
     out.push(format!("  - name: {}", yaml_scalar(&row.name)));
     for (k, v) in row_pairs(row) {
-        out.push(format!("    {}: {}", k, yaml_scalar(v)));
+        out.push(format!("    {}: {}", k, yaml_scalar(&v)));
     }
 }
 
@@ -539,7 +539,7 @@ fn build_minimal_yaml(row: &ModelRow, think: &ThinkCfg) -> String {
         if k == "name" {
             continue;
         }
-        s.push_str(&format!("    {}: {}\n", k, yaml_scalar(v)));
+        s.push_str(&format!("    {}: {}\n", k, yaml_scalar(&v)));
     }
     s.push('\n');
     if !row.model_id.is_empty() {
