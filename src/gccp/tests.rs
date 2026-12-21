@@ -315,6 +315,19 @@ fn parse_criteria_tolerates_missing_closing_tag() {
 }
 
 #[test]
+fn parse_criteria_accepts_single_object() {
+    // 弱模型单条判据省略外层数组直接输出对象（实机 GRAD 响应形态）
+    let resp = "[CRITERIA]\n\
+        {\"type\":\"file\",\"path\":\"/tmp/ok.txt\",\"contains\":\"ok\"}\n\
+        [/CRITERIA]";
+    let c = parse_criteria(resp).expect("单对象应视为单条判据");
+    let arr: serde_json::Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 1);
+    assert_eq!(arr[0]["path"], "/tmp/ok.txt");
+    assert_eq!(arr[0]["contains"], "ok");
+}
+
+#[test]
 fn task_goal_keeps_facts_without_grad_text() {
     let s = GccpState {
         goal: "生成报告".into(),

@@ -127,13 +127,17 @@ pub fn parse_criteria(resp: &str) -> Option<String> {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok().or_else(|| {
-        let start = raw.find('[')?;
-        let end = raw.rfind(']')?;
-        serde_json::from_str::<serde_json::Value>(&raw[start..=end]).ok()
-    })?;
+    let parsed = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .or_else(|| slice_json(raw))?;
+    let items: Vec<&serde_json::Value> = match &parsed {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        // 弱模型单条判据常省略外层数组，直接输出对象
+        serde_json::Value::Object(_) => vec![&parsed],
+        _ => return None,
+    };
     let mut out = Vec::new();
-    for item in parsed.as_array()? {
+    for item in items {
         if let Some(v) = valid_criterion(item) {
             out.push(v);
         }
@@ -142,6 +146,20 @@ pub fn parse_criteria(resp: &str) -> Option<String> {
         return None;
     }
     serde_json::to_string(&out).ok()
+}
+
+/// 从带前后说明文字的块中截取 JSON 数组或对象。
+fn slice_json(raw: &str) -> Option<serde_json::Value> {
+    for (open, close) in [('[', ']'), ('{', '}')] {
+        if let (Some(a), Some(b)) = (raw.find(open), raw.rfind(close)) {
+            if a < b {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[a..=b]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 单条判据的字段校验与规范化（与服务端 verifier 判据格式对齐）。
