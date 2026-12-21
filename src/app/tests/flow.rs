@@ -647,3 +647,20 @@ fn view_failed_steps_lists_switch_reason() {
     );
     assert!(!app.is_busy(), "查看失败步骤不应发起请求");
 }
+
+/// GCCP/GRAD 准备阶段可显式退出回普通对话：不能被困在五问/流程图确认里。
+#[tokio::test]
+async fn setup_phase_cancel_returns_to_chat() {
+    let _h = crate::test_env::Home::new("setup-cancel");
+    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
+    let mut app = App::new("agents/main.agent.yaml", gw);
+    app.task_mode = true;
+    app.gccp.goal = "打开火狐".into();
+    app.set_flow_phase(FlowPhase::GccpRound(2));
+    // 用户取消：不再发起任何请求，直接回到普通对话并清空准备态
+    app.submit_input("取消").expect("submit cancel");
+    assert_eq!(app.flow_phase, FlowPhase::Chat);
+    assert!(!app.task_mode);
+    assert!(app.gccp.goal.is_empty());
+    assert!(app.pending.is_none(), "本地退出不应发起后台请求");
+}

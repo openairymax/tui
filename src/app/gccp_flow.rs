@@ -22,6 +22,22 @@ impl App {
         self.ask_gccp_round(1);
     }
 
+    /// 退出任务集准备阶段（GCCP/GRAD）回到普通对话。
+    ///
+    /// 不依赖 Ctrl+X 中止在途请求：准备阶段可能根本没有挂起请求（例如
+    /// 提问失败或用户被门禁带入五问），必须有纯本地出口避免被困住。
+    pub(super) fn abort_task_setup(&mut self, note: &str) {
+        self.gccp_pending = None;
+        self.gccp.reset();
+        self.task_mode = false;
+        self.resume_token = None;
+        self.set_task_state(TaskState::Executing);
+        self.set_task_control(TaskControl::Running);
+        self.set_flow_phase(FlowPhase::Chat);
+        self.add_message(MessageRole::System, note.to_string());
+        self.add_log("INFO", format!("退出任务集准备阶段：{}", note));
+    }
+
     /// GCCP 两段式交互第二段（P-A）：处理目标澄清轮的用户作答，携带
     /// gccp_answers 重发同一 prompt 完成澄清闭环。
     ///
@@ -118,7 +134,13 @@ impl App {
                 );
             }
             Err(e) => {
-                self.add_message(MessageRole::System, format!("GCCP 提问失败：{}", e));
+                // 提问失败不能把用户永久留在 GccpRound：该阶段的后续输入
+                // 全被当成问题答案消费，普通对话无法继续。退回对话并如实说明。
+                log::warn!("apply_ask_gccp: round={} 提问失败，退出任务集：{}", round, e);
+                self.abort_task_setup(&format!(
+                    "GCCP 提问失败：{}。已退出任务集并回到普通对话，可重新发送你的需求。",
+                    e
+                ));
             }
         }
     }

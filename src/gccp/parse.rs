@@ -100,6 +100,20 @@ pub fn is_confirm(input: &str) -> bool {
     )
 }
 
+/// 用户输入是否为退出任务集准备阶段的指令（GCCP/GRAD）。
+///
+/// 服务端启发式或两段式澄清把一轮普通输入带入任务集准备流程后，用户
+/// 必须能显式退出：否则五问/流程图确认会把后续每条输入都吃成答案，
+/// 正常对话再也发不出去。
+pub fn is_cancel_setup(input: &str) -> bool {
+    let t = input.trim().to_lowercase();
+    let t = t.trim_matches(['！', '!', '。', '.', ' ', '，', ',', '？', '?']);
+    matches!(
+        t,
+        "取消" | "退出" | "放弃" | "取消任务" | "退出任务" | "不做了" | "cancel" | "quit"
+    )
+}
+
 /// 用户输入是否为任务完成指令（触发技能沉淀）
 pub fn is_task_done_input(input: &str) -> bool {
     let t = input.trim().to_lowercase();

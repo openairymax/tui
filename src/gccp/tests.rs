@@ -356,3 +356,14 @@ fn task_state_terminal_and_blocked_sets() {
     assert!(!TaskState::Executing.is_blocked());
     assert!(!TaskState::Paused.is_terminal());
 }
+
+/// 退出任务集准备阶段的指令识别：用户被带入 GCCP/GRAD 后必须有出口。
+#[test]
+fn cancel_setup_recognizes_exit_words() {
+    for s in ["取消", "退出", "放弃", "取消任务", "Cancel", " quit ", "取消？"] {
+        assert!(is_cancel_setup(s), "应识别为退出指令: {}", s);
+    }
+    for s in ["确认", "你好", "打开火狐", "取消订单"] {
+        assert!(!is_cancel_setup(s), "不应识别为退出指令: {}", s);
+    }
+}

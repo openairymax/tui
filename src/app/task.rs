@@ -544,6 +544,17 @@ impl App {
             return Ok(());
         }
 
+        // GCCP/GRAD 准备阶段显式退出：这些阶段的输入会被当成问题答案或
+        // 流程图反馈消费，必须有一条不经在途请求（Ctrl+X）的本地出口。
+        if matches!(
+            self.flow_phase,
+            FlowPhase::GccpRound(_) | FlowPhase::GccpClarify | FlowPhase::GradConfirm
+        ) && gccp::is_cancel_setup(&input)
+        {
+            self.abort_task_setup("已取消任务集准备，回到普通对话。");
+            return Ok(());
+        }
+
         match self.flow_phase {
             FlowPhase::Chat | FlowPhase::Executing => {
                 // 任务集执行中：用户宣告完成 → 自动提炼经验并沉淀为技能
