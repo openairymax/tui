@@ -274,7 +274,11 @@ impl GatewayClient {
         let gccp_need_interaction = result
             .get("gccp_need_interaction")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || result
+                .get("interaction_required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let gccp_questions: Vec<GccpQuestion> = result
             .get("gccp_questions")
             .and_then(|v| serde_json::from_value(v.clone()).ok())

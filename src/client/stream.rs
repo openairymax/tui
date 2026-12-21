@@ -289,6 +289,9 @@ impl GatewayClient {
         let mut needs_intent: Option<serde_json::Value> = None;
         // C-17：显式声明 task 但缺可执行判据 → needs_criteria 门禁对象
         let mut needs_criteria: Option<serde_json::Value> = None;
+        // GCCP 交互轮：run_end 随终态帧下发引导标记与问题集
+        let mut gccp_need_interaction = false;
+        let mut gccp_questions: Vec<super::GccpQuestion> = Vec::new();
         let mut plan_unavailable: Option<String> = None;
         // C-17：完成判据复核证据（tool_d verifier 逐项结果）
         let mut verification: Option<serde_json::Value> = None;
@@ -495,6 +498,25 @@ impl GatewayClient {
                     // C-17：复核证据随终态帧下发（成功亦含 ok=true），
                     // 界面据此逐项呈现判据结果。
                     verification = ev.data.get(gen::AIRY_RS_K_VERIFICATION).cloned();
+                    // GCCP 交互轮：问题集与引导标记（同步/流式同源）
+                    if ev
+                        .data
+                        .get("gccp_need_interaction")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || ev
+                            .data
+                            .get("interaction_required")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                    {
+                        gccp_need_interaction = true;
+                        gccp_questions = ev
+                            .data
+                            .get("gccp_questions")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                    }
                     // 工具轨迹随终态帧整体下发（tool/arguments/result/ok）：
                     // tool_start/tool_end 只有动作名与成败，不足以还原调用。
                     if let Some(tr) = ev.data.get(gen::AIRY_RS_K_TOOL_TRACE) {
@@ -561,7 +583,7 @@ impl GatewayClient {
         // 引擎成功以 message 帧为权威内容；无 message 时回退增量累积。
         // needs_intent / needs_criteria 门禁帧不触达引擎，文本为空是预期结果。
         let response = final_content.unwrap_or(text_acc);
-        let gated = needs_intent.is_some() || needs_criteria.is_some();
+        let gated = needs_intent.is_some() || needs_criteria.is_some() || gccp_need_interaction;
         if response.trim().is_empty() && !soft && !gated {
             return Err(anyhow::anyhow!("agent.run_stream: empty result"));
         }
@@ -581,8 +603,8 @@ impl GatewayClient {
             cost_usd: None,
             thinking: None,
             tool_trace,
-            gccp_need_interaction: false,
-            gccp_questions: Vec::new(),
+            gccp_need_interaction,
+            gccp_questions,
             status: run_status,
             resume_token: resume_out,
             rounds_used,
