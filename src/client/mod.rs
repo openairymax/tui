@@ -124,6 +124,8 @@ impl GatewayClient {
     /// `complete_text`（llm.complete），避免工具与任务台账副作用。
     // 公开 API 签名稳定优先（WS-1 冻结）：业务参数为 gateway params
     // 的显式形态，压缩为参数结构体会破坏既有全部调用点。
+    // 冻结入口保留供既有调用方/测试使用；生产路径改走 send_message_goal
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         &self,
