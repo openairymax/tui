@@ -183,6 +183,7 @@ async fn drive_turn(base_url: &str) -> (Result<RunResponse>, Vec<String>, Vec<St
             None,
             None,
             None,
+            None,
             false,
             |chunk| t.lock().unwrap().push(chunk.to_string()),
             |evt| g.lock().unwrap().push(evt.to_string()),
@@ -581,6 +582,7 @@ async fn replay_delta_first_char_within_100ms() {
             None,
             None,
             None,
+            None,
             false,
             move |_c| {
                 let mut g = fc.lock().unwrap();
@@ -679,6 +681,7 @@ async fn task_turn_consumes_plan_step_and_task_state() {
             None,
             None,
             None,
+            None,
             false,
             |_c| {},
             |evt| g.lock().unwrap().push(evt.to_string()),
@@ -748,6 +751,7 @@ async fn task_turn_needs_intent_is_not_an_error() {
             "agents/main.agent.yaml",
             None,
             "sess_t15",
+            None,
             None,
             None,
             None,

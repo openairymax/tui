@@ -87,7 +87,10 @@ impl GatewayClient {
     /// `confirmed`：用户已确认目标/计划（GCCP 门禁通过）。对话轮不带确认，
     /// 长任务在门禁处得到 needs_intent（零引擎/零工具调用），由上层进入
     /// 目标确认流程后带 confirmed=true 重新提交。
-    // 12 参数 = 9 业务参数 + 确认位 + 双回调（流式渲染通道）：签名冻结
+    ///
+    /// `success_criteria`（C-17）：结构化完成判据 JSON 文本；非空时随
+    /// params.success_criteria 下发，由服务端判据门禁与 verifier 复核。
+    // 13 参数 = 10 业务参数 + 确认位 + 双回调（流式渲染通道）：签名冻结
     // 理由同 send_message；回调独立泛型不可并入参数结构体。
     #[allow(clippy::too_many_arguments)]
     pub async fn run_task_stream_turn<F, E>(
@@ -101,6 +104,7 @@ impl GatewayClient {
         gccp_answers: Option<&str>,
         resume_token: Option<&str>,
         declared_mode: Option<&str>,
+        success_criteria: Option<&str>,
         confirmed: bool,
         on_text: F,
         on_tool: E,
@@ -112,6 +116,7 @@ impl GatewayClient {
         self.stream_turn(
             METHOD_TASK_SUBMIT_STREAM,
             declared_mode,
+            success_criteria,
             confirmed,
             prompt,
             agent_file,
@@ -132,6 +137,7 @@ impl GatewayClient {
         &self,
         method: &str,
         declared_mode: Option<&str>,
+        success_criteria: Option<&str>,
         confirmed: bool,
         prompt: &str,
         agent_file: &str,
@@ -163,6 +169,14 @@ impl GatewayClient {
             }
             if let Some(m) = declared_mode {
                 params["mode"] = serde_json::Value::String(m.to_string());
+            }
+            if let Some(c) = success_criteria {
+                if !c.trim().is_empty() {
+                    params["success_criteria"] = serde_json::from_str::<serde_json::Value>(c)
+                        .ok()
+                        .filter(|v| v.is_array())
+                        .unwrap_or_else(|| serde_json::Value::String(c.to_string()));
+                }
             }
             if confirmed {
                 params["gccp_confirmed"] = serde_json::Value::Bool(true);

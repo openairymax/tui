@@ -62,18 +62,29 @@ pub fn build_grad_prompt(state: &GccpState) -> String {
          [/DAG]\n\
          - nodes 的 id 从 n1 起递增，label 为步骤一句话动作（≤24 字）\n\
          - edges 表达依赖：from 完成是 to 开始的前置条件；无依赖关系的步骤可并行（同层）\n\
-         - DAG 必须与上述执行步骤一致，包含全部步骤及其依赖关系\n",
+         - DAG 必须与上述执行步骤一致，包含全部步骤及其依赖关系\n\n\
+         还必须输出机器可验证的完成判据，格式如下（严格 JSON 数组）：\n\
+         [CRITERIA]\n\
+         [{{\"type\":\"file\",\"path\":\"/绝对路径\",\"contains\":\"期望内容\"}}]\n\
+         [/CRITERIA]\n\
+         - 仅允许 type=file（path 为绝对路径，contains 可选）、\
+         cmd（cmd 为可执行命令）、service（port 为端口号）、\
+         rpc（daemon 与 method 非空）\n\
+         - 每条判据必须可由程序自动取证；无可行判据时输出 []\n",
         state.facts()
     )
 }
 
-/// 拼接执行阶段的上下文（目标 + 事实 + 流程图）
-pub fn build_execute_prompt(state: &GccpState) -> String {
-    format!(
-        "【任务目标】\n{}\n\n【已确认事实】\n{}\n【任务流程图（已确认）】\n{}\n\n\
-         请按照已确认的流程图开始执行任务，每一步完成后简要汇报进展。",
-        state.goal,
-        state.facts(),
-        state.grad_plan
-    )
+/// 执行轮提交的任务目标（原始目标 + 已确认事实）。
+///
+/// GRAD 流程图与判据分别由执行轮的其他通道承载：DAG 由服务端 think_d
+/// 统一规划并注入 system，判据经 success_criteria 透传。把流程图全文与
+/// 「按流程图执行」指令拼进 goal 会污染服务端规划节点与检索上下文。
+pub fn build_task_goal(state: &GccpState) -> String {
+    let goal = state.goal.trim();
+    let facts = state.facts();
+    if facts.trim().is_empty() {
+        return goal.to_string();
+    }
+    format!("{goal}\n\n已确认事实：\n{}", facts.trim_end())
 }

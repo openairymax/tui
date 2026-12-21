@@ -658,9 +658,15 @@ impl App {
                 text.push_str(&format!("判据示例：{}。", shown.join("、")));
             }
         }
-        text.push_str("请说明期望的文件、命令或服务状态后重新提交。");
-        log::info!("apply_chat_result: needs_criteria 门禁，退回对话补充判据");
-        self.set_flow_phase(FlowPhase::Chat);
+        if self.task_mode {
+            text.push_str("请提出修改意见，在流程图中补充可验证的验收判据后重新确认。");
+            log::info!("needs_criteria 门禁：停留流程图确认阶段，等待修订判据");
+            self.set_flow_phase(FlowPhase::GradConfirm);
+        } else {
+            text.push_str("请说明期望的文件、命令或服务状态后重新提交。");
+            log::info!("needs_criteria 门禁：退回对话补充判据");
+            self.set_flow_phase(FlowPhase::Chat);
+        }
         self.add_message(MessageRole::System, text);
     }
 

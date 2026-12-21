@@ -178,6 +178,7 @@ impl App {
                     None,
                     resume.as_deref(),
                     resume.as_deref().map(|_| "task"),
+                    None,
                     confirmed,
                     |chunk| {
                         let _ = stream_tx.send(chunk.to_string());
@@ -293,20 +294,23 @@ impl App {
 
     /// 发起任务执行轮事件流请求（C-15 统一入口：task.submit_stream）。
     ///
-    /// 用户在 GRAD 阶段确认后进入执行：仅携带 `gccp_confirmed=true`，
-    /// 模式由服务端按统一入口裁决（客户端不自行声明 task，避免在无结构化
-    /// 判据时触发显式 task 判据门禁）；计划/子目标/状态迁移经
-    /// plan/step/task_state 事件渲染（不再依赖正文 [MODE:TASK] 标记）。
+    /// 用户在 GRAD 阶段确认后进入执行：携带 `gccp_confirmed=true`、显式
+    /// `mode=task` 与 GRAD 生成的结构化判据。判据缺失时由服务端门禁返回
+    /// needs_criteria（零引擎/零工具调用），不在客户端伪造或跳过复核。
+    /// 计划/子目标/状态迁移经 plan/step/task_state 事件渲染（不再依赖
+    /// 正文 [MODE:TASK] 标记）。
     pub(super) fn start_run_stream_pending(
         &mut self,
         kind: PendingKind,
         prompt: &str,
         history: Option<serde_json::Value>,
         gccp_answers: Option<String>,
+        success_criteria: Option<&str>,
     ) {
         let gateway = self.gateway.clone();
         let agent_file = self.agent_file.clone();
         let prompt = prompt.to_string();
+        let criteria = success_criteria.map(str::to_string);
         let model = if self.model.is_empty() {
             None
         } else {
@@ -328,7 +332,8 @@ impl App {
                     history,
                     gccp_answers.as_deref(),
                     None,
-                    None,
+                    Some("task"),
+                    criteria.as_deref(),
                     true,
                     |chunk| {
                         let _ = stream_tx.send(chunk.to_string());

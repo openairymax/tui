@@ -99,7 +99,7 @@ fn prompts_use_correct_rounds() {
     assert!(build_qn_prompt(&s2, 2).contains("A1: 部署系统"));
     assert!(build_qn_prompt(&s2, 5).contains("Q5:"));
     assert!(build_grad_prompt(&s).contains("[GRAD]"));
-    assert!(build_execute_prompt(&s).contains("已确认事实"));
+    assert!(build_grad_prompt(&s).contains("[CRITERIA]"));
 }
 
 #[test]
@@ -270,6 +270,45 @@ fn task_state_of_maps_protocol_names() {
     assert_eq!(task_state_of("unverified"), Some(TaskState::Unverified));
     assert_eq!(task_state_of("weird"), None);
     assert_eq!(task_state_of(""), None);
+}
+
+#[test]
+fn parse_criteria_validates_and_normalizes() {
+    let resp = "[GRAD]\n步骤\n[CRITERIA]\n\
+        [{\"type\":\"file\",\"path\":\"/tmp/out.txt\",\"contains\":\"ok\"},\
+        {\"type\":\"cmd\",\"cmd\":\"true\"},\
+        {\"type\":\"service\",\"port\":8080},\
+        {\"type\":\"rpc\",\"daemon\":\"agent_d\",\"method\":\"agent.health\"}]\n[/CRITERIA]";
+    let c = parse_criteria(resp).expect("criteria");
+    let arr: serde_json::Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 4);
+    assert_eq!(arr[0]["path"], "/tmp/out.txt");
+}
+
+#[test]
+fn parse_criteria_rejects_invalid_entries() {
+    // 相对路径、缺字段、未知类型、空数组、无块均为 None
+    let bad = "[CRITERIA][{\"type\":\"file\",\"path\":\"rel.txt\"},\
+               {\"type\":\"cmd\"},{\"type\":\"x\"}] [/CRITERIA]";
+    assert!(parse_criteria(bad).is_none());
+    assert!(parse_criteria("[CRITERIA][]\n[/CRITERIA]").is_none());
+    assert!(parse_criteria("[CRITERIA]not-json[/CRITERIA]").is_none());
+    assert!(parse_criteria("无判据块").is_none());
+}
+
+#[test]
+fn task_goal_keeps_facts_without_grad_text() {
+    let s = GccpState {
+        goal: "生成报告".into(),
+        q1: "输出路径".into(),
+        a1: "/tmp/r.txt".into(),
+        grad_plan: "[GRAD]\n请按照已确认的流程图开始执行任务".into(),
+        ..Default::default()
+    };
+    let goal = build_task_goal(&s);
+    assert!(goal.starts_with("生成报告"));
+    assert!(goal.contains("已确认事实"));
+    assert!(!goal.contains("请按照已确认的流程图"));
 }
 
 /// D-13：终态只含已收口三态；阻断态 = 暂停 + 两个异常终态。

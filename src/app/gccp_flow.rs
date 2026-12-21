@@ -5,7 +5,6 @@
 //
 // GCCP 任务事实确认与 GRAD 双思考：澄清、计划、确认、收尾与技能沉淀。
 
-use super::context::HistoryPolicy;
 use super::*;
 
 impl App {
@@ -159,6 +158,8 @@ impl App {
                 if plan.is_empty() {
                     self.gccp.grad_plan.clear();
                     self.gccp.dag = None;
+                    self.gccp.criteria = None;
+                    self.gccp.init_node_states();
                     self.add_message(
                         MessageRole::System,
                         "GRAD 生成失败：模型未返回流程图，请输入修改意见或输入「确认」重试。"
@@ -174,6 +175,9 @@ impl App {
                 } else {
                     self.gccp.dag = None;
                 }
+                // 结构化判据：解析 [CRITERIA] 块，随执行轮 success_criteria
+                // 透传；无有效条目为 None，由服务端判据门禁拒绝进入执行
+                self.gccp.criteria = gccp::parse_criteria(&r.response);
                 // 节点状态数组随 DAG 就绪（mark_all_running/done 才有载体，
                 // 2.3.9 层级可视化：Executing 阶段逐节点着色）
                 self.gccp.init_node_states();
@@ -184,10 +188,19 @@ impl App {
                         .to_string(),
                 );
                 log::info!(
-                    "apply_grad_plan: GRAD 已生成（grad_plan_len={}，dag={}）",
+                    "apply_grad_plan: GRAD 已生成（grad_plan_len={}，dag={}，criteria={}）",
                     self.gccp.grad_plan.len(),
-                    self.gccp.dag.as_ref().map(|d| d.node_count()).unwrap_or(0)
+                    self.gccp.dag.as_ref().map(|d| d.node_count()).unwrap_or(0),
+                    self.gccp.criteria.is_some()
                 );
+                if self.gccp.criteria.is_none() {
+                    self.add_message(
+                        MessageRole::System,
+                        "流程图未包含可自动验证的完成判据；确认执行时将被判据门禁拒绝，\
+                         请先输入修改意见补充可验证的验收标准（文件/命令/服务/接口）。"
+                            .to_string(),
+                    );
+                }
             }
             Err(e) => {
                 self.add_message(MessageRole::System, format!("GRAD 生成失败：{}", e));
@@ -218,26 +231,27 @@ impl App {
             // 节点进入执行中（P2-C：Executing 阶段 DAG 持续渲染）
             self.gccp.mark_all_running();
 
-            // 注入目标 + 已确认事实 + 流程图，LLM 开始执行。
-            // C-15：执行轮走统一任务编排入口 task.submit_stream（与 CLI 同源），
-            // 由服务端模式裁决 + GCCP 门禁放行；客户端携带 gccp_confirmed
-            // （用户已在本阶段确认），计划/子目标/状态经 plan/step/task_state
-            // 事件回传渲染——不再依赖正文 [MODE:TASK] 标记或客户端 agent spec。
-            let prompt = gccp::build_execute_prompt(&self.gccp);
-            // 执行轮同样携带对话历史（GCCP 确认过程），编排分支可引用上下文
-            // （0.1.18 B1：Full 策略——任务确认链完整性优先，边界标记包裹）
-            let history = self.build_history_messages(&prompt, input, HistoryPolicy::Full);
+            // C-15：执行轮走统一任务编排入口 task.submit_stream（与 CLI 同源）。
+            // goal 只送原始目标 + 已确认事实，不拼 GRAD 全文——计划由服务端
+            // think_d 统一生成并注入 system，避免执行 prompt 污染规划节点；
+            // 结构化判据经 success_criteria 下发，由服务端判据门禁与
+            // verifier 复核（客户端不携带无判据的执行请求）。
+            let prompt = gccp::build_task_goal(&self.gccp);
+            let criteria = self.gccp.criteria.clone();
+            let history = None;
             self.start_run_stream_pending(
                 PendingKind::GradConfirm { confirmed: true },
                 &prompt,
                 history,
                 None,
+                criteria.as_deref(),
             );
         } else {
             // 用户反馈 → LLM 修订流程图（修订轮不走 agent 编排，保持对话式修订）
             let prompt = format!(
                 "用户对任务流程图（GRAD）的反馈：{}\n请基于反馈修订流程图，以 [GRAD] 开头，\
-                 包含任务目标、执行步骤与验收标准。",
+                 包含任务目标、执行步骤与验收标准；同时给出更新后的 [DAG] 与 \
+                 [CRITERIA] 结构化块（格式与首次生成一致）。",
                 input
             );
             self.dispatch(PendingKind::GradConfirm { confirmed: false }, &prompt);
@@ -272,7 +286,10 @@ impl App {
                     }
                     // C-17：判据门禁——无判据的任务不启动（零引擎/零工具调用）。
                     if let Some(nc) = r.needs_criteria.clone() {
+                        // 门禁未进入执行：回到流程图确认阶段（保留 GRAD
+                        // 全文与目标），用户可修订补充判据后重新确认
                         self.show_needs_crit(&nc);
+                        self.gccp.init_node_states();
                         return;
                     }
                     // C-14-07：预算暂停先于「任务完成」判定——引擎的预算
@@ -296,6 +313,9 @@ impl App {
                     }
                 } else {
                     self.gccp.grad_plan = r.response.trim().to_string();
+                    self.gccp.dag = gccp::parse_dag(&r.response);
+                    self.gccp.criteria = gccp::parse_criteria(&r.response);
+                    self.gccp.init_node_states();
                     self.add_message(MessageRole::Agent, r.response.clone());
                     self.add_message(
                         MessageRole::System,

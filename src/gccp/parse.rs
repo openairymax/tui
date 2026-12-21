@@ -110,6 +110,74 @@ pub fn is_task_done_input(input: &str) -> bool {
     )
 }
 
+/// 从 GRAD 输出解析机器可验证完成判据（`[CRITERIA]` 块）。
+///
+/// 返回规范化后的 JSON 数组字符串；块缺失、JSON 非法、条目字段不全或
+/// 无有效条目时返回 None，由服务端判据门禁拒绝进入任务执行。
+pub fn parse_criteria(resp: &str) -> Option<String> {
+    let rest = resp.split_once("[CRITERIA]")?.1;
+    let raw = rest.split_once("[/CRITERIA]")?.0.trim();
+    let raw = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let mut out = Vec::new();
+    for item in parsed.as_array()? {
+        if let Some(v) = valid_criterion(item) {
+            out.push(v);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&out).ok()
+}
+
+/// 单条判据的字段校验与规范化（与服务端 verifier 判据格式对齐）。
+fn valid_criterion(v: &serde_json::Value) -> Option<serde_json::Value> {
+    let ty = v.get("type")?.as_str()?;
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|x| !x.trim().is_empty())
+    };
+    let mut o = serde_json::Map::new();
+    match ty {
+        "file" => {
+            let path = field("path")?;
+            if !path.starts_with('/') {
+                return None;
+            }
+            o.insert("type".into(), "file".into());
+            o.insert("path".into(), path.into());
+            if let Some(c) = field("contains") {
+                o.insert("contains".into(), c.into());
+            }
+        }
+        "cmd" => {
+            o.insert("type".into(), "cmd".into());
+            o.insert("cmd".into(), field("cmd")?.into());
+        }
+        "service" => {
+            let port = v.get("port")?.as_u64()?;
+            if port == 0 || port > 65535 {
+                return None;
+            }
+            o.insert("type".into(), "service".into());
+            o.insert("port".into(), port.into());
+        }
+        "rpc" => {
+            o.insert("type".into(), "rpc".into());
+            o.insert("daemon".into(), field("daemon")?.into());
+            o.insert("method".into(), field("method")?.into());
+        }
+        _ => return None,
+    }
+    Some(serde_json::Value::Object(o))
+}
+
 /// 剥离 [TASK:DONE] 标记及其所在行（展示用）。
 ///
 /// C-17 起模型不再被要求输出该标记，完成判定改由服务端判据复核承担；
