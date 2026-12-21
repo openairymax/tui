@@ -20,10 +20,11 @@ use std::path::PathBuf;
 pub struct ModelRow {
     pub name: String,
     pub mode: String,       // api | local
-    pub api_format: String, // openai | anthropic
+    pub api_format: String, // chat | messages | local（daemon 精确匹配的枚举）
     pub base_url: String,
     pub model_id: String,
     pub api_key_env: String,
+    pub extra_headers: String,
     pub context_window: String,
     pub max_output: String,
     pub tool_rounds: String,
@@ -41,6 +42,7 @@ impl ModelRow {
             ("tool_rounds", &self.tool_rounds),
             ("vision", &self.vision),
             ("thinking", &self.thinking),
+            ("extra_headers", &self.extra_headers),
         ] {
             if !val.is_empty() {
                 v.push((k, val.as_str()));
@@ -243,6 +245,7 @@ fn set_row_field(row: &mut ModelRow, k: &str, v: &str) {
         "base_url" => row.base_url = v,
         "model_id" => row.model_id = v,
         "api_key_env" => row.api_key_env = v,
+        "extra_headers" => row.extra_headers = v,
         "context_window" => row.context_window = v,
         "max_output" => row.max_output = v,
         "tool_rounds" => row.tool_rounds = v,
@@ -304,7 +307,7 @@ fn patch_default_model(original: &str, name: &str) -> String {
         }
         match split_kv(trimmed) {
             Some(("default_model", _)) => {
-                lines[i] = format!("default_model: {}", name);
+                lines[i] = format!("default_model: {}", yaml_scalar(name));
                 replaced = true;
                 break;
             }
@@ -314,8 +317,8 @@ fn patch_default_model(original: &str, name: &str) -> String {
     }
     if !replaced {
         match insert_at {
-            Some(i) => lines.insert(i, format!("default_model: {}", name)),
-            None => lines.push(format!("default_model: {}", name)),
+            Some(i) => lines.insert(i, format!("default_model: {}", yaml_scalar(name))),
+            None => lines.push(format!("default_model: {}", yaml_scalar(name))),
         }
     }
     lines.join("\n") + "\n"
@@ -337,7 +340,22 @@ fn patch_lines(original: &str, idx: usize, row: &ModelRow, think: &ThinkCfg) -> 
 
     if idx < item_starts.len() {
         let start = item_starts[idx];
-        let end = item_starts.get(idx + 1).copied().unwrap_or(lines.len());
+        // 块结束边界：下一个模型项或下一个顶层键行。不能直接用
+        // lines.len()：最后一个模型块会吞掉 default_model/slots/think
+        // 等顶层键，再在块尾补字段造成顶层键缩进错位与重复段。
+        let mut end = lines.len();
+        for i in (start + 1)..lines.len() {
+            let l = lines[i];
+            let trimmed = l.trim_start();
+            let indent = l.len() - trimmed.len();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if indent == 0 || (indent == 2 && trimmed.starts_with("- ")) {
+                end = i;
+                break;
+            }
+        }
         // 目标块之前的内容原样保留（文件头注释 / 其他顶层键）
         for l in &lines[..start] {
             out.push(l.to_string());
@@ -348,13 +366,13 @@ fn patch_lines(original: &str, idx: usize, row: &ModelRow, think: &ThinkCfg) -> 
             let trimmed = l.trim_start();
             let indent = l.len() - trimmed.len();
             if i == 0 {
-                block.push(format!("  - name: {}", row.name));
+                block.push(format!("  - name: {}", yaml_scalar(&row.name)));
                 continue;
             }
             if indent >= 4 {
                 if let Some((k, _)) = split_kv(trimmed) {
                     if let Some(v) = row_value(k, row) {
-                        block.push(format!("    {}: {}", k, v));
+                        block.push(format!("    {}: {}", k, yaml_scalar(v)));
                         continue;
                     }
                 }
@@ -369,7 +387,7 @@ fn patch_lines(original: &str, idx: usize, row: &ModelRow, think: &ThinkCfg) -> 
             .collect();
         for (k, v) in row_pairs(row) {
             if !existing.contains(&k.to_string()) {
-                block.push(format!("    {}: {}", k, v));
+                block.push(format!("    {}: {}", k, yaml_scalar(v)));
             }
         }
         out.extend(block);
@@ -391,7 +409,7 @@ fn patch_lines(original: &str, idx: usize, row: &ModelRow, think: &ThinkCfg) -> 
             // default_model 指向被替换的旧 model_id → 跟随新 model_id
             if let (Some(old), Some((k, v))) = (old_model_id.as_deref(), split_kv(trimmed)) {
                 if k == "default_model" && unquote(v.trim()) == old {
-                    out.push(format!("default_model: {}", row.model_id));
+                    out.push(format!("default_model: {}", yaml_scalar(&row.model_id)));
                     i += 1;
                     continue;
                 }
@@ -428,9 +446,9 @@ fn append_model_block(out: &mut Vec<String>, row: &ModelRow) {
     if !has_header {
         out.push("models:".to_string());
     }
-    out.push(format!("  - name: {}", row.name));
+    out.push(format!("  - name: {}", yaml_scalar(&row.name)));
     for (k, v) in row_pairs(row) {
-        out.push(format!("    {}: {}", k, v));
+        out.push(format!("    {}: {}", k, yaml_scalar(v)));
     }
 }
 
@@ -440,13 +458,13 @@ fn write_tail_sections(out: &mut Vec<String>, think: &ThinkCfg, rest: &[&str]) {
     out.push("".to_string());
     out.push("slots:".to_string());
     if !think.slow_model.is_empty() {
-        out.push(format!("  t2: {}", think.slow_model));
+        out.push(format!("  t2: {}", yaml_scalar(&think.slow_model)));
     }
     if !think.fast_model.is_empty() {
-        out.push(format!("  t1f: {}", think.fast_model));
+        out.push(format!("  t1f: {}", yaml_scalar(&think.fast_model)));
     }
     if !think.prof_model.is_empty() {
-        out.push(format!("  t1p: {}", think.prof_model));
+        out.push(format!("  t1p: {}", yaml_scalar(&think.prof_model)));
     }
     out.push("".to_string());
     out.push("think:".to_string());
@@ -516,27 +534,27 @@ fn build_minimal_yaml(row: &ModelRow, think: &ThinkCfg) -> String {
     // name 单独成行一次（此前在循环内重复写 `- name:`，生成 N 个碎片
     // 模型项，read_model_yaml 取 rows.first() 读到空 context_window，
     // 向导高级选项配置静默丢失——0.1.8 修复）
-    s.push_str(&format!("  - name: {}\n", row.name));
+    s.push_str(&format!("  - name: {}\n", yaml_scalar(&row.name)));
     for (k, v) in row_pairs(row) {
         if k == "name" {
             continue;
         }
-        s.push_str(&format!("    {}: {}\n", k, v));
+        s.push_str(&format!("    {}: {}\n", k, yaml_scalar(v)));
     }
     s.push('\n');
     if !row.model_id.is_empty() {
-        s.push_str(&format!("default_model: {}\n", row.model_id));
+        s.push_str(&format!("default_model: {}\n", yaml_scalar(&row.model_id)));
     }
     s.push('\n');
     s.push_str("slots:\n");
     if !think.slow_model.is_empty() {
-        s.push_str(&format!("  t2: {}\n", think.slow_model));
+        s.push_str(&format!("  t2: {}\n", yaml_scalar(&think.slow_model)));
     }
     if !think.fast_model.is_empty() {
-        s.push_str(&format!("  t1f: {}\n", think.fast_model));
+        s.push_str(&format!("  t1f: {}\n", yaml_scalar(&think.fast_model)));
     }
     if !think.prof_model.is_empty() {
-        s.push_str(&format!("  t1p: {}\n", think.prof_model));
+        s.push_str(&format!("  t1p: {}\n", yaml_scalar(&think.prof_model)));
     }
     s.push('\n');
     s.push_str("think:\n");
@@ -559,6 +577,39 @@ fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
         v = v[..c].trim();
     }
     Some((k, v))
+}
+
+/// YAML 标量转义：含 `: `、` #`、引号、换行或首尾空格时加双引号。
+///
+/// 之前所有值都裸写，extra_headers（如 `anthropic-version: 2023-06-01`）
+/// 与含冒号的模型名会把一行拆成非法结构，daemon 解析失败。
+fn yaml_scalar(v: &str) -> String {
+    let risky = v.is_empty()
+        || v.contains(": ")
+        || v.contains(" #")
+        || v.starts_with('#')
+        || v.starts_with('-')
+        || v.starts_with(' ')
+        || v.ends_with(' ')
+        || v.chars()
+            .any(|c| matches!(c, '"' | '\'' | '\n' | '\r' | '\t' | '{' | '}' | '[' | ']'));
+    if !risky {
+        return v.to_string();
+    }
+    let mut s = String::with_capacity(v.len() + 2);
+    s.push('"');
+    for c in v.chars() {
+        match c {
+            '\\' => s.push_str("\\\\"),
+            '"' => s.push_str("\\\""),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            _ => s.push(c),
+        }
+    }
+    s.push('"');
+    s
 }
 
 /// 去引号（YAML 字符串值可能带引号）。
@@ -636,6 +687,7 @@ think:
             base_url: "https://api.deepseek.com".into(),
             model_id: "deepseek-flash".into(),
             api_key_env: "MODEL_1_API_KEY".into(),
+            extra_headers: String::new(),
             ..Default::default()
         };
         let think = ThinkCfg {

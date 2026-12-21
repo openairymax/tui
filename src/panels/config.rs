@@ -169,8 +169,12 @@ fn model_table_lines() -> Vec<Line<'static>> {
             _ => "API",
         };
         let fmt_zh = match r.api_format.as_str() {
-            "anthropic" => "Anthropic",
-            _ => "OpenAI",
+            "messages" => "Anthropic Messages",
+            "local" => "本地推理",
+            "chat" => "OpenAI 兼容",
+            // 兼容旧配置里未迁移的写法，避免显示误标
+            "anthropic" => "Anthropic Messages",
+            _ => "OpenAI 兼容",
         };
         let key_set = if r.api_key_env.is_empty() {
             "本地免 Key".to_string()

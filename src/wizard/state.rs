@@ -39,6 +39,8 @@ pub struct WizardResult {
     pub provider: String,
     pub api_key_set: bool,
     pub think_enabled: bool,
+    /// 落盘失败原因（None 表示成功或用户主动跳过）；非空即 configured=false。
+    pub error: Option<String>,
 }
 
 /// 首次启动向导状态
@@ -397,6 +399,19 @@ impl WizardState {
     fn normalize(&mut self) {
         let Some(spec) = self.spec() else { return };
         for (i, f) in spec.fields.iter().enumerate().take(self.form.len()) {
+            // 旧版向导写出的 openai/anthropic 是 daemon 不认识的格式名
+            // （adapter 只匹配 chat/messages/local，未知值静默回落 chat），
+            // 回填与提交前统一迁移到合法枚举。
+            if f.key == FieldKey::ApiFormat {
+                let mapped = match self.form[i].value.trim() {
+                    "openai" => Some("chat"),
+                    "anthropic" => Some("messages"),
+                    _ => None,
+                };
+                if let Some(v) = mapped {
+                    self.form[i].value = v.to_string();
+                }
+            }
             if let FieldKind::Options { opts, strict: true } = f.kind {
                 let cur = self.form[i].value.trim().to_string();
                 if !opts.contains(&cur.as_str()) {
@@ -532,9 +547,21 @@ impl WizardState {
             } else {
                 API_KEY_ENV.to_string()
             };
-            let api_key_set = !api_key_env.is_empty()
+            // Anthropic Messages 协议强制要求 anthropic-version；模型行没有
+            // 单独表单字段，按接口格式注入默认值，避免配置完成却必然 400。
+            let extra_headers = if api_format == "messages" {
+                "anthropic-version: 2023-06-01".to_string()
+            } else {
+                String::new()
+            };
+            let mut error: Option<String> = None;
+            let need_key = !api_key_env.is_empty();
+            let api_key_set = need_key
                 && !api_key.is_empty()
                 && persist::write_secret(&api_key_env, &api_key);
+            if need_key && !api_key.is_empty() && !api_key_set {
+                error = Some("API Key 写入 secrets.env 失败（检查 AIRY_HOME 权限）".to_string());
+            }
             let row = ModelRow {
                 name,
                 mode,
@@ -542,6 +569,7 @@ impl WizardState {
                 base_url,
                 model_id: model_id.clone(),
                 api_key_env,
+                extra_headers,
                 context_window,
                 max_output,
                 tool_rounds,
@@ -557,13 +585,16 @@ impl WizardState {
             };
             if let Err(e) = models_cfg::patch_model_yaml(0, &row, &think) {
                 log::warn!("wizard: model.yaml 写回失败: {}", e);
+                error = Some(format!("model.yaml 写回失败：{}", e));
             }
+            let ok = error.is_none();
             self.result = Some(WizardResult {
-                configured: true,
-                model: model_id,
+                configured: ok,
+                model: if ok { model_id } else { String::new() },
                 provider,
                 api_key_set,
                 think_enabled,
+                error,
             });
             log::info!(
                 "wizard: finished (lang={}, configured=true, api_key_set={}, think={})",
@@ -578,6 +609,7 @@ impl WizardState {
                 provider: String::new(),
                 api_key_set: false,
                 think_enabled: false,
+                error: None,
             });
             log::info!("wizard: finished (lang={}, configured=false)", lang_code);
         }
