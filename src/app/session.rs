@@ -114,6 +114,14 @@ impl App {
     /// API Key 与模型表已由向导直接写回 secrets.env / model.yaml（llm_d 热加载），
     /// 此处仅同步当前会话模型并记录日志。
     pub fn apply_wizard_result(&mut self, r: &crate::wizard::WizardResult) {
+        if let Some(err) = r.error.as_deref() {
+            // 落盘失败必须如实告知并保持未配置，不能只写日志后声称已完成
+            self.add_log("ERROR", format!("向导配置失败：{}", err));
+            self.add_message(
+                MessageRole::System,
+                format!("模型配置未写入：{}。可在 /config 中重试。", err),
+            );
+        }
         if !r.model.is_empty() {
             self.model = r.model.clone();
             persist_model(&self.model);
