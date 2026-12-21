@@ -592,8 +592,8 @@ async fn apply_turn_state_resumes_with_server_token() {
     app.resume_token = None;
 
     let turns = serde_json::json!({"count": 2, "turns": [
-        {"turn_id": "a", "state": "running", "token": "skip"},
-        {"turn_id": "b", "state": "paused", "token": "tok-9"},
+        {"turn_id": "a", "state": "running", "resume_token": "skip"},
+        {"turn_id": "b", "state": "paused", "resume_token": "tok-9"},
     ]});
     app.apply_turn_state(Ok(turns));
     assert!(app.is_busy(), "取得令牌后应发起续跑");

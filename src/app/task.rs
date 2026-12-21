@@ -989,7 +989,7 @@ fn paused_token(value: &serde_json::Value) -> Option<String> {
         .as_array()?
         .iter()
         .find(|t| t.get("state").and_then(|s| s.as_str()) == Some("paused"))?
-        .get("token")?
+        .get("resume_token")?
         .as_str()
         .map(str::to_string)
 }
@@ -1035,21 +1035,34 @@ mod tests {
     #[test]
     fn paused_token_picks_first_paused_turn() {
         let v = json!({"count": 3, "turns": [
-            {"turn_id": "a", "state": "running", "token": "run"},
-            {"turn_id": "b", "state": "paused", "token": "tok-1"},
-            {"turn_id": "c", "state": "paused", "token": "tok-2"},
+            {"turn_id": "a", "state": "running", "resume_token": "run"},
+            {"turn_id": "b", "state": "paused", "resume_token": "tok-1"},
+            {"turn_id": "c", "state": "paused", "resume_token": "tok-2"},
         ]});
         assert_eq!(paused_token(&v).as_deref(), Some("tok-1"));
+    }
+
+    #[test]
+    fn paused_token_ignores_legacy_token_key() {
+        // 契约锁定：daemon 的 agent.turns 只写 resume_token；
+        // 旧键 token 不再是有效令牌来源，防止键名回归。
+        let v = json!({"turns": [
+            {"turn_id": "b", "state": "paused", "token": "tok-1"},
+        ]});
+        assert_eq!(paused_token(&v), None);
     }
 
     #[test]
     fn paused_token_ignores_missing_or_empty() {
         assert_eq!(paused_token(&json!({"turns": []})), None);
         assert_eq!(
-            paused_token(&json!({"turns": [{"state": "running", "token": "x"}]})),
+            paused_token(&json!({"turns": [{"state": "running", "resume_token": "x"}]})),
             None
         );
-        assert_eq!(paused_token(&json!({"turns": [{"state": "paused"}]})), None);
+        assert_eq!(
+            paused_token(&json!({"turns": [{"state": "paused"}]})),
+            None
+        );
         assert_eq!(paused_token(&json!({})), None);
     }
 
