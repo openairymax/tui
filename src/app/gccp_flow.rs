@@ -155,7 +155,19 @@ impl App {
         match res {
             Ok(r) => {
                 self.acc_tokens(&r);
-                self.gccp.grad_plan = r.response.trim().to_string();
+                let plan = r.response.trim().to_string();
+                if plan.is_empty() {
+                    self.gccp.grad_plan.clear();
+                    self.gccp.dag = None;
+                    self.add_message(
+                        MessageRole::System,
+                        "GRAD 生成失败：模型未返回流程图，请输入修改意见或输入「确认」重试。"
+                            .to_string(),
+                    );
+                    log::warn!("apply_grad_plan: 空响应，保留 GradConfirm 等待重试");
+                    return;
+                }
+                self.gccp.grad_plan = plan;
                 // 结构化 DAG 依赖图：解析 [DAG] 块（失败降级为纯文本流程图，不影响流程）
                 if let Some(dag) = gccp::parse_dag(&r.response) {
                     self.gccp.dag = Some(dag);
