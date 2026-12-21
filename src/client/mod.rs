@@ -58,9 +58,13 @@ impl GatewayClient {
             .user_agent(ua.clone())
             .build()
             .context("Failed to create HTTP client")?;
+        // 一元 JSON-RPC 含 GCCP/GRAD 生成等慢轮：本地模型单轮可超 60 秒，
+        // 短超时会把服务端仍在执行的工作误判为请求失败；长任务可经 task.cancel
+        // 中止，超时只作兜底防连接永久悬挂。
+        const RPC_TIMEOUT: Duration = Duration::from_secs(900);
         let rs = agentrt_rs::client::ClientBuilder::new(&base_url)
             .user_agent(&ua)
-            .timeout(Duration::from_secs(60))
+            .timeout(RPC_TIMEOUT)
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to create protocol client: {e}"))?;
 
