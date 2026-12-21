@@ -116,13 +116,22 @@ pub fn is_task_done_input(input: &str) -> bool {
 /// 无有效条目时返回 None，由服务端判据门禁拒绝进入任务执行。
 pub fn parse_criteria(resp: &str) -> Option<String> {
     let rest = resp.split_once("[CRITERIA]")?.1;
-    let raw = rest.split_once("[/CRITERIA]")?.0.trim();
+    // 弱模型常漏写闭合标签：无 [/CRITERIA] 时取块后全文再定位 JSON 数组。
+    let raw = match rest.split_once("[/CRITERIA]") {
+        Some((body, _)) => body,
+        None => rest,
+    };
     let raw = raw
+        .trim()
         .trim_start_matches("```json")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok().or_else(|| {
+        let start = raw.find('[')?;
+        let end = raw.rfind(']')?;
+        serde_json::from_str::<serde_json::Value>(&raw[start..=end]).ok()
+    })?;
     let mut out = Vec::new();
     for item in parsed.as_array()? {
         if let Some(v) = valid_criterion(item) {

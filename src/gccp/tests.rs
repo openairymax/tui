@@ -100,6 +100,14 @@ fn prompts_use_correct_rounds() {
     assert!(build_qn_prompt(&s2, 5).contains("Q5:"));
     assert!(build_grad_prompt(&s).contains("[GRAD]"));
     assert!(build_grad_prompt(&s).contains("[CRITERIA]"));
+    let sg = GccpState {
+        goal: "写文件 ok".into(),
+        ..Default::default()
+    };
+    let gp = build_grad_prompt(&sg);
+    assert!(gp.contains("任务目标（用户原始请求）"));
+    assert!(gp.contains("写文件 ok"));
+    assert!(gp.contains("不是生成文档本身"));
 }
 
 #[test]
@@ -294,6 +302,16 @@ fn parse_criteria_rejects_invalid_entries() {
     assert!(parse_criteria("[CRITERIA][]\n[/CRITERIA]").is_none());
     assert!(parse_criteria("[CRITERIA]not-json[/CRITERIA]").is_none());
     assert!(parse_criteria("无判据块").is_none());
+}
+
+#[test]
+fn parse_criteria_tolerates_missing_closing_tag() {
+    // 弱模型常漏写 [/CRITERIA] 或尾随说明文字
+    let resp = "[CRITERIA]\n[{\"type\":\"file\",\"path\":\"/tmp/ok.txt\",\"contains\":\"ok\"}]\n\
+        以上为判据";
+    let c = parse_criteria(resp).expect("criteria");
+    let arr: serde_json::Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(arr[0]["path"], "/tmp/ok.txt");
 }
 
 #[test]

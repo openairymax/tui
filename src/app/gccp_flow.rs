@@ -94,15 +94,21 @@ impl App {
         match res {
             Ok(r) => {
                 self.acc_tokens(&r);
-                // 解析本轮问题并存入 GccpState
-                for (n, q) in gccp::parse_questions(&r.response) {
-                    match n {
-                        1 => self.gccp.q1 = q.clone(),
-                        2 => self.gccp.q2 = q.clone(),
-                        3 => self.gccp.q3 = q.clone(),
-                        4 => self.gccp.q4 = q.clone(),
-                        5 => self.gccp.q5 = q.clone(),
-                        _ => {}
+                // 只把本轮问题写入对应槽位：弱模型可能重复输出 Q1，
+                // 不能让后轮输出覆盖已确认的早期问题；编号不匹配时回落到本轮。
+                let parsed = gccp::parse_questions(&r.response);
+                let q = parsed
+                    .iter()
+                    .find(|(n, _)| *n == u32::from(round))
+                    .or_else(|| parsed.first())
+                    .map(|(_, s)| s.clone());
+                if let Some(q) = q {
+                    match round {
+                        1 => self.gccp.q1 = q,
+                        2 => self.gccp.q2 = q,
+                        3 => self.gccp.q3 = q,
+                        4 => self.gccp.q4 = q,
+                        _ => self.gccp.q5 = q,
                     }
                 }
                 self.add_message(MessageRole::Agent, r.response.clone());
