@@ -344,8 +344,7 @@ fn patch_lines(original: &str, idx: usize, row: &ModelRow, think: &ThinkCfg) -> 
         // lines.len()：最后一个模型块会吞掉 default_model/slots/think
         // 等顶层键，再在块尾补字段造成顶层键缩进错位与重复段。
         let mut end = lines.len();
-        for i in (start + 1)..lines.len() {
-            let l = lines[i];
+        for (i, l) in lines.iter().enumerate().skip(start + 1) {
             let trimmed = l.trim_start();
             let indent = l.len() - trimmed.len();
             if trimmed.is_empty() {
