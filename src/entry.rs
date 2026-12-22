@@ -346,8 +346,6 @@ async fn run_tui(
     // 消息正文的唯一权威在 mem_d；历史由主循环在水合就绪后按 conv 回填。
     // 文件缺失/损坏保持单 tab（对话仍可从 mem_d 还原）。
     app.restore_tabs();
-    // D-13-04：任务态从 task_state.json 独立恢复（阻断态才提示三选）。
-    app.restore_task_state();
 
     // ── Phase 3c: 项目上下文文件机制（AGENTS.md / CLAUDE.md 等价物，P1）──
     let project_dir = cli.project.as_ref().map(std::path::PathBuf::from);
@@ -368,6 +366,8 @@ async fn run_tui(
     app.probe_connection();
     // C-19：槽位 effective 快照同批并发（徽标判据，静默落地）。
     app.probe_slots();
+    // D-13：任务态恢复同批并发，从服务端 agent.turns 查询未完成回合。
+    app.probe_restore_task_state();
     info!("App state initialized. boot probe dispatched");
 
     // Main event loop
@@ -558,6 +558,7 @@ async fn run_app<B: Backend + engine::compose::FrameSync>(
         // 启动期连接探测结果消费（§6.1 #1）：晚到即热修正连接态，不阻塞首绘。
         app.poll_boot();
         app.poll_slots();
+        app.poll_restore_task_state();
         // 在途请求结果消费（流式增量 / 结果落定 / 审批待决议）。空闲期内部早退
         // 无开销；busy 期它是唯一的流式与落定入口——等待期不再有独立内层循环。
         app.poll_pending(beats.has(Beat::Approvals));

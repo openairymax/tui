@@ -314,6 +314,8 @@ pub struct App {
     pub slots_degraded: bool,
     /// 槽位快照在途请求（与连接探测并发，静默落地）
     slots_rx: Option<tokio::sync::oneshot::Receiver<Result<serde_json::Value>>>,
+    /// 启动恢复探测在途请求（D-13：查询服务端未完成回合，静默落地）
+    restore_rx: Option<tokio::sync::oneshot::Receiver<Result<serde_json::Value>>>,
     /// 思考阶段开始时刻（首个 reasoning 增量到达时记录；chat 流式状态行
     /// 显示耗时，2026-08-19 与 C 版 CLI 的 "N 字 · T.Ts" 进度对齐）。
     pub stream_reasoning_start: Option<Instant>,
@@ -538,6 +540,7 @@ impl App {
             slot_models: Default::default(),
             slots_degraded: false,
             slots_rx: None,
+            restore_rx: None,
             stream_reasoning_start: None,
             last_reasoning: None,
             think_scroll: 0,

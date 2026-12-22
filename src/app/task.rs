@@ -34,13 +34,13 @@ impl App {
     }
 
     /// 任务集状态迁移（C-14-07）唯一入口：记录迁移轨迹，供事故复盘对账。
-    /// D-13：阻断态迁移即落 `task_state.json`，跨进程重启后仍能三选。
+    /// D-13：状态事实源只在服务端（task_state 事件 + agent.turns 断点），
+    /// 本地不再落盘第二份状态；重启恢复见 task_store.rs 的服务端查询。
     pub(super) fn set_task_state(&mut self, to: TaskState) {
         let from = self.task_state;
         if from != to {
             log::info!("task_state: {:?} -> {:?}（{}）", from, to, to.label());
             self.task_state = to;
-            self.save_task_state();
         }
     }
 
@@ -994,7 +994,7 @@ impl App {
 ///
 /// 纯函数（不读 App 状态），便于直测；令牌缺失或为空都按「不可续跑」处理，
 /// 由调用方给出重新下发的提示。
-fn paused_token(value: &serde_json::Value) -> Option<String> {
+pub(super) fn paused_token(value: &serde_json::Value) -> Option<String> {
     value
         .get("turns")?
         .as_array()?
