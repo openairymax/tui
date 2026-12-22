@@ -71,6 +71,10 @@ use text::*;
 /// 0.1.19 L7：界值收敛到 budget.rs 单一来源，此处仅保留调用路径。
 pub(crate) use crate::budget::MAX_CHAT_MESSAGES;
 
+/// C-15 run_id 时间线恢复的在途回放：成功时为 run_id 与 hall.replay 事件。
+type TimelineRestoreRx =
+    Option<tokio::sync::oneshot::Receiver<Result<(String, Vec<HallEvent>)>>>;
+
 /// Application state.
 pub struct App {
     /// Agent file being used
@@ -317,7 +321,7 @@ pub struct App {
     /// 启动恢复探测在途请求（D-13：查询服务端未完成回合，静默落地）
     restore_rx: Option<tokio::sync::oneshot::Receiver<Result<serde_json::Value>>>,
     /// C-15：凭 run_id 恢复时间线的在途回放（run_id + hall.replay 事件）
-    restore_timeline_rx: Option<tokio::sync::oneshot::Receiver<Result<(String, Vec<HallEvent>)>>>,
+    restore_timeline_rx: TimelineRestoreRx,
     /// 思考阶段开始时刻（首个 reasoning 增量到达时记录；chat 流式状态行
     /// 显示耗时，2026-08-19 与 C 版 CLI 的 "N 字 · T.Ts" 进度对齐）。
     pub stream_reasoning_start: Option<Instant>,

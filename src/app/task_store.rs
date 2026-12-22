@@ -331,12 +331,12 @@ mod tests {
         ];
         let msgs = timeline_messages(&events);
         let texts: Vec<&str> = msgs.iter().map(|(_, t)| t.as_str()).collect();
-        assert!(texts.iter().any(|t| *t == "写个文件"));
+        assert!(texts.contains(&"写个文件"));
         assert!(texts.iter().any(|t| t.contains("已生成 2 步执行计划")));
         assert!(texts.iter().any(|t| t.starts_with("计划 1/2：读配置")));
         assert!(texts.iter().any(|t| t.starts_with("计划 2/2：写文件")));
         assert!(texts.iter().any(|t| t.contains("fs_write")));
-        assert!(texts.iter().any(|t| *t == "已完成。"));
+        assert!(texts.contains(&"已完成。"));
         assert!(texts.iter().any(|t| t.contains("任务终态：completed")));
         assert_eq!(msgs[0].0, MessageRole::User);
     }
