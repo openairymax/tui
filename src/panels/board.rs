@@ -3,7 +3,7 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// Task board panel (hall.board): work_hall persisted execution instances
+// Task board panel (hall.board): tasks derived from the hall event ledger
 // + live agent roster from agent_d, refreshed on the Beat::Hall beat by
 // app.poll_hall().
 

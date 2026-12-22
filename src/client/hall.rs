@@ -19,10 +19,10 @@ use super::stream::{sse_buf_extend, sse_frame_end};
 use super::{GatewayClient, HallBoard, HallEvent, HallTask};
 
 impl GatewayClient {
-    /// 任务看板（hall.board）：work_hall 持久化执行实例 + agent_d 在线 agent 名单。
+    /// 任务看板（hall.board）：hall 事件账本派生的任务 + agent_d 在线 agent 名单。
     ///
-    /// gateway 直接读取 $AIRY_HOME/state/work_hall_state.json 并转发
-    /// agent_d.list 实时数据，任何前端都能拿到同一块看板。
+    /// gateway 只读 hall 事件账本并转发 agent_d.list 实时数据，
+    /// 任何前端都能拿到同一块看板。
     pub async fn hall_board(&self) -> Result<HallBoard> {
         let result = self.rpc_call("hall.board", serde_json::json!({})).await?;
         serde_json::from_value(result).context("Failed to parse hall.board")

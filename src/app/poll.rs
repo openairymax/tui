@@ -209,7 +209,7 @@ impl App {
 
     /// hall 面板（看板/事件流）数据拉取：面板激活时刷新。
     ///
-    /// 看板 = hall.board（work_hall 持久化实例 + 在线 agent）；
+    /// 看板 = hall.board（hall 事件任务 + 在线 agent）；
     /// 事件流 = hall.stream（全局 gseq 因果序，最新 512 条）。
     /// 数据经 gateway 统一转发，任何前端看到同一份状态。
     ///

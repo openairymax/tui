@@ -46,7 +46,7 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  F3          - 显示运行时日志".to_string(),
         "  F4          - 显示记忆统计".to_string(),
         "  F5          - 显示插件列表".to_string(),
-        "  F6          - 任务看板（work_hall 执行实例 + 在线 agent，实时刷新）".to_string(),
+        "  F6          - 任务看板（hall 事件任务 + 在线 agent，实时刷新）".to_string(),
         "  F7          - 事件流（全局 gseq 因果序回放）".to_string(),
         "  F8          - 切换到 CLI（airy_cli；CLI 中 /tui 切回）".to_string(),
         "  F9          - 后端日志（daemon 尾部 + 等待事件高亮）".to_string(),
