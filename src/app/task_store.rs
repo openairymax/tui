@@ -102,7 +102,7 @@ pub(super) fn timeline_messages(events: &[HallEvent]) -> Vec<(MessageRole, Strin
                     let text = if s.is_empty() {
                         "（未命名步骤）"
                     } else {
-                        s
+                        s.as_str()
                     };
                     out.push((
                         MessageRole::ToolCall,
