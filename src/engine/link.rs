@@ -115,7 +115,9 @@ mod tests {
     #[test]
     fn connect_backoff_grows_and_caps() {
         use super::{connect_backoff_ms, CONNECT_TRIES};
-        assert!(CONNECT_TRIES > 1, "首探失败必须有重试预算");
+        const {
+            assert!(CONNECT_TRIES > 1, "首探失败必须有重试预算");
+        }
         let first = connect_backoff_ms(1, 0);
         let second = connect_backoff_ms(2, 0);
         let last = connect_backoff_ms(10, 0);
