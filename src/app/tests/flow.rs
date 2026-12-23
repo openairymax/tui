@@ -258,6 +258,62 @@ fn boot_probe_applies_late_result() {
     assert_eq!(app.take_landed(), Some(crate::engine::sched::Lane::Poll));
 }
 
+/// IS-30：首探失败按退避重试，预算耗尽前不得把连接态判为不可达；耗尽
+/// 后才落死判，且不再无限重试。
+#[test]
+fn boot_probe_retries_before_declaring_unreachable() {
+    let _h = crate::test_env::Home::new("boot-retry");
+    let mut app = App::new("agents/main.agent.yaml");
+    app.take_landed();
+    app.set_clock(0);
+    app.boot_attempt = 0;
+    app.probe_connection();
+    assert!(!app.connected);
+    assert!(
+        !app.status_message.contains("unreachable"),
+        "单次失败不得立即判不可达: {}",
+        app.status_message
+    );
+    // 未到退避时刻不重发
+    app.set_clock(1);
+    app.poll_boot();
+    assert_eq!(app.boot_attempt, 1, "未到点不得消耗重试预算");
+    // 退避到点后连续重试，最后一次耗尽预算才判离线
+    let tries = crate::engine::link::CONNECT_TRIES;
+    for _ in 1..tries {
+        app.set_clock(app.boot_retry_at);
+        app.poll_boot();
+    }
+    assert!(
+        app.status_message.contains("unreachable"),
+        "预算耗尽应落不可达: {}",
+        app.status_message
+    );
+    let exhausted = app.boot_attempt;
+    app.set_clock(app.boot_retry_at.saturating_add(10_000));
+    app.poll_boot();
+    assert_eq!(app.boot_attempt, exhausted, "耗尽后不得无限重试");
+}
+
+/// IS-30：网关经健康 ping 确认存活时，启动期耗尽的重试预算归零并补发
+/// 探测，不再停在离线死判上。
+#[test]
+fn boot_probe_recovers_once_gateway_is_reachable() {
+    let _h = crate::test_env::Home::new("boot-recover");
+    let mut app = App::new("agents/main.agent.yaml");
+    app.connected = false;
+    app.boot_q = false;
+    app.boot_attempt = crate::engine::link::CONNECT_TRIES;
+    app.set_clock(0);
+    app.reprobe_if_offline();
+    assert_eq!(app.boot_attempt, 1, "恢复时应重置预算并补发探测");
+    assert!(
+        !app.status_message.contains("unreachable"),
+        "补发探测不得立刻落死判: {}",
+        app.status_message
+    );
+}
+
 /// U8（0.1.19 L7）：leader 取最近完整围栏代码块，未闭合尾块与空块不计。
 #[test]
 fn last_code_picks_latest_complete_block() {

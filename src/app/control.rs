@@ -219,31 +219,68 @@ impl App {
         if self.boot_q {
             return;
         }
+        self.boot_attempt = self.boot_attempt.saturating_add(1);
         match self.send_query("boot.ping", "ping", &serde_json::json!({})) {
             Ok(()) => self.boot_q = true,
-            Err(e) => self.apply_probe(Err(anyhow!(e))),
+            Err(e) => self.boot_failed(e),
+        }
+    }
+
+    /// 一次连接探测失败的统一处置（IS-30）：预算内按退避重试，只有预算
+    /// 耗尽才把连接态判为不可达——网关冷启动时的单次失败不落死判。
+    fn boot_failed(&mut self, err: String) {
+        if self.boot_attempt < crate::engine::link::CONNECT_TRIES {
+            let backoff = crate::engine::link::connect_backoff_ms(self.boot_attempt, self.clock_ms);
+            self.boot_retry_at = self.clock_ms.saturating_add(backoff);
+            log::debug!(
+                "连接探测第 {} 次失败，{}ms 后重试：{err}",
+                self.boot_attempt,
+                backoff
+            );
+            return;
+        }
+        self.apply_probe(Err(anyhow!(err)));
+    }
+
+    /// 网关经健康 ping 确认存活时补齐连接态（IS-30）：若启动探测已耗尽
+    /// 预算判过离线，重置重试计数并补发一次探测，恢复连接态与版本信息。
+    pub(super) fn reprobe_if_offline(&mut self) {
+        if !self.connected && !self.boot_q {
+            self.boot_attempt = 0;
+            self.probe_connection();
         }
     }
 
     /// 消费启动期连接探测结果：应答到达即热修正连接态。
     pub fn poll_boot(&mut self) {
         if !self.boot_q {
+            // 首探失败后的退避重试（IS-30）：到点再发；预算耗尽前不判不可达。
+            if self.boot_attempt > 0
+                && self.boot_attempt < crate::engine::link::CONNECT_TRIES
+                && self.clock_ms >= self.boot_retry_at
+            {
+                self.probe_connection();
+            }
             return;
         }
         match self.take_query("boot.ping") {
             Some(Ok(v)) => {
                 self.boot_q = false;
-                let parsed = serde_json::from_value::<crate::client::HealthResponse>(v)
-                    .map_err(|e| anyhow!("健康应答无法解析：{e}"));
-                self.apply_probe(parsed);
+                match serde_json::from_value::<crate::client::HealthResponse>(v) {
+                    Ok(health) => {
+                        self.boot_attempt = 0;
+                        self.apply_probe(Ok(health));
+                    }
+                    Err(e) => self.boot_failed(format!("健康应答无法解析：{e}")),
+                }
             }
             Some(Err(e)) => {
                 self.boot_q = false;
-                self.apply_probe(Err(anyhow!(e)));
+                self.boot_failed(e);
             }
             None if !self.pipe_alive() => {
                 self.boot_q = false;
-                self.apply_probe(Err(anyhow!("事件管道不可用")));
+                self.boot_failed("事件管道不可用".to_string());
             }
             None => {}
         }

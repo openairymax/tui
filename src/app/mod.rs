@@ -414,6 +414,10 @@ pub struct App {
     pub project_context: String,
     /// 启动期连接探测在途标记（§6.1 #1：与首帧并发，晚到热修正连接态）
     boot_q: bool,
+    /// 启动期连接探测的已尝试次数与下次重试时刻（IS-30；时刻取主循环
+    /// 注入的单调时钟，与其余时刻判定同源）
+    boot_attempt: u32,
+    boot_retry_at: u64,
     /// 2026-08-17：F8 请求切换到 CLI（airy_cli）——主循环收到标志后
     /// 恢复终端并以 exec 语义替换当前进程（见 main.rs run_tui）。
     pub switch_to_cli: bool,

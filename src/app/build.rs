@@ -173,6 +173,8 @@ impl App {
             approvals: Vec::new(),
             project_context: String::new(),
             boot_q: false,
+            boot_attempt: 0,
+            boot_retry_at: 0,
             switch_to_cli: false,
             hall_board: None,
             hall_events: Vec::new(),

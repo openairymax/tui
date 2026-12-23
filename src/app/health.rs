@@ -89,7 +89,11 @@ impl App {
         match self.health_q.take() {
             None => {}
             Some(HealthStage::Ping { full }) => match self.take_query("health.ping") {
-                Some(Ok(_)) => self.start_health_deps(full),
+                Some(Ok(_)) => {
+                    // 网关已确认存活：启动探测若曾耗尽预算判离线，补探测恢复连接态。
+                    self.reprobe_if_offline();
+                    self.start_health_deps(full)
+                }
                 Some(Err(e)) => {
                     self.note_dep("gateway", false, now_ms, Some(&e));
                     self.sync_banner(now_ms);
