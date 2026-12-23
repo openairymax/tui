@@ -459,12 +459,11 @@ impl App {
             "/help".into(),
             "/clear".into(),
             "/status".into(),
+            "/theme".into(),
             "/sessions".into(),
             "/new".into(),
             "/close".into(),
             "/rename".into(),
-            "/export".into(),
-            "/find".into(),
             "/memory".into(),
             "/skills".into(),
             "/board".into(),
@@ -495,9 +494,14 @@ impl App {
             return;
         }
         let before = &self.input[..pos];
+        // 空白字符可能是多字节（如全角空格 U+3000），rfind 返回的是该字符
+        // 的起始字节索引，+1 会落在字符内部导致切片 panic；必须按该字符的
+        // UTF-8 长度推进到下一个字符边界。
         let word_start = before
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let prefix = before[word_start..].to_string();
 

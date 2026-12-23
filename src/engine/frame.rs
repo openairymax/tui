@@ -3,360 +3,228 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 帧度量（IS-20 / X2-25 / X8-05 / X8-06）：环形采样 + 分位数 + 超预算判定。
+// 单帧渲染的六阶段词汇表（0.1.21 X2-25a，§23.9 #10 帧预算口径）。
 //
-// 分段口径（如实标注，不造不可测阶段）：ratatui 的 `Terminal::draw` 把 buffer
-// diff 与后端编码写串在一起执行，双缓冲字段私有，外部只能整段计时。因此真正
-// 可分离的分段只有四段：
-//   Layout 渲染回调（App 构建整帧），主循环在闭包内打点；
-//   Diff   `Terminal::draw` 中扣除后端写与 flush 的剩余部分（差异计算）；
-//   Write  后端 `draw`（单元格编码 + 写系统调用），由 `engine::meter` 计时；
-//   Flush  后端 `flush`，由 `engine::meter` 计时。
-// X2-25 卡面列出的 compose / encode / present 三段在 ratatui 内不可再分：
-// compose 与 encode 同属一次 backend draw，present 即 flush 收尾，故按
-// §36.11.1 的同类口径登记为卡级偏差，不以虚构阶段充数。
+// 一帧从排版到上屏分六段：compose（排版）→ diff（缓冲差异）→ encode（转义
+// 编码）→ write（写出通道）→ flush（冲刷）→ present（换帧提交）。六段之和
+// 即整帧耗时，p95 ≤ 16ms 的判据按段归因。名字与下标是跨模块契约：名字即
+// JSONL 的键，下标即环形缓冲的列，故集中在此一处定义，杜绝各处自写一套。
 //
-// 缓冲在构造时一次性分配（`RING_CAP` 帧覆盖写），运行期零增长；报告按帧数
-// 节拍输出 p50/p95/峰值，`AIRY_TUI_FRAME_LOG` 开启时逐帧写 JSONL 供离线复算。
+// 本模块只定义词汇与容器，不取时钟、不做 IO——采样时刻由调用方注入（与 L4
+// 同一口径），逐帧留存归 X8-05a 环形缓冲，分位聚合归 X8-06a。
+//
+// 未采样的段以 `None` 表示，与「耗时 0」严格区分：P2 原子帧后端落地前，
+// diff/encode/write/flush 尚无打点，不得以 0 冒充已采集，否则 p95 与按段
+// 归因会得到「一切正常」的假象。
+//
+// 六阶段表是 X8-05a 环形缓冲与 X8-06a 聚合器的跨卡契约（名字即 JSONL 键、
+// 下标即环槽列），先于消费者落地；故非测试构建下按 exit.rs 同例放宽
+// dead_code，消费者接线后此注记随之删除。
 
-use crate::budget::FRAME_BUDGET_US;
+#![cfg_attr(not(test), allow(dead_code))]
 
-/// 环形缓冲槽数（X8-05a：1,024 帧覆盖写）。
-pub(crate) const RING_CAP: usize = 1_024;
+use std::time::Duration;
 
-/// 报告节拍：每 N 成帧一条 info 日志（按帧数而非时间，确定性）。
-pub(crate) const REPORT_EVERY: u64 = 512;
-
-/// 微秒钳位：单帧耗时超过 u32 上限（约 71 分钟）无诊断意义，按上限截断。
-pub(crate) fn usat(v: u64) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
+/// 帧内阶段的执行顺序，判别值即列下标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Compose,
+    Diff,
+    Encode,
+    Write,
+    Flush,
+    Present,
 }
 
-/// 单帧采样。`present_us` 为 `Terminal::draw` 全程，`write_us`/`flush_us`
-/// 是其中的后端分段，故 `diff_us` 为差值而非独立观测。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Sample {
-    /// 自进程启动起的成帧序号（1 起）。
-    pub frame: u64,
-    /// 渲染回调耗时。
-    pub layout_us: u32,
-    /// `Terminal::draw` 全程耗时。
-    pub present_us: u32,
-    /// 后端写（编码 + 系统调用）耗时。
-    pub write_us: u32,
-    /// 后端 flush 耗时。
-    pub flush_us: u32,
-    /// 本帧触碰的单元格数（ratatui 只交出变化过的单元格）。
-    pub cells: u32,
-    /// 本帧写出的字节数（含控制序列）。
-    pub bytes: u32,
-}
+impl Stage {
+    /// 阶段总数：环形缓冲列宽、聚合器遍历次数均由此导出。
+    pub(crate) const N: usize = 6;
 
-impl Sample {
-    /// 差异计算耗时（`present - write - flush`）；饱和减避免计时抖动下溢。
-    pub(crate) fn diff_us(&self) -> u32 {
-        self.present_us
-            .saturating_sub(self.write_us)
-            .saturating_sub(self.flush_us)
+    /// 定长阶段表：顺序即执行顺序，供遍历与完整性校验。
+    pub(crate) const ALL: [Stage; Self::N] = [
+        Stage::Compose,
+        Stage::Diff,
+        Stage::Encode,
+        Stage::Write,
+        Stage::Flush,
+        Stage::Present,
+    ];
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
     }
 
-    /// 整帧耗时：渲染回调 + `Terminal::draw` 全程。
-    pub(crate) fn total_us(&self) -> u32 {
-        self.layout_us.saturating_add(self.present_us)
-    }
-
-    /// 是否落在 §3.5 帧预算之外（8ms）。
-    pub(crate) fn over_budget(&self) -> bool {
-        u64::from(self.total_us()) > FRAME_BUDGET_US
+    /// 稳态名字：日志与 JSONL 的键。改名等于改样本格式，须同步 golden。
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Stage::Compose => "compose",
+            Stage::Diff => "diff",
+            Stage::Encode => "encode",
+            Stage::Write => "write",
+            Stage::Flush => "flush",
+            Stage::Present => "present",
+        }
     }
 }
 
-/// 分位结果（最近秩法）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Pct {
-    pub p50: u32,
-    pub p95: u32,
-    pub max: u32,
+/// 阶段耗时汇聚口：采样点把本段耗时交出，由容器决定留存形态。
+///
+/// 单帧容器（`Costs`）按帧留存，环形缓冲按槽留存；采样点无需感知两者差异。
+pub(crate) trait StageSink {
+    fn stage_cost(&mut self, stage: Stage, cost: Duration);
 }
 
-impl Pct {
-    /// 由**已升序排序**的样本取分位；空样本返回全零。
-    pub(crate) fn of(sorted: &[u32]) -> Self {
-        let Some(&max) = sorted.last() else {
-            return Self::default();
-        };
+/// 一帧的六段耗时（μs，`None` = 该段未采样）与写出档位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Costs {
+    us: [Option<u64>; Stage::N],
+    /// 本帧的写出档位编码（X2-30b）：0 为默认档，取值见 `ladder::Ladder`。
+    ///
+    /// 它不是耗时，不参与合计与完整性判据；与耗时同槽留存，是因为判读
+    /// p95 时若不看该帧由哪一档写出，会把降级帧的「快」误当成优化成果。
+    ladder: u8,
+}
+
+impl Costs {
+    pub(crate) const fn new() -> Self {
         Self {
-            p50: rank(sorted, 50),
-            p95: rank(sorted, 95),
-            max,
+            us: [None; Stage::N],
+            ladder: 0,
         }
+    }
+
+    pub(crate) fn set(&mut self, stage: Stage, us: u64) {
+        self.us[stage.index()] = Some(us);
+    }
+
+    pub(crate) fn get(&self, stage: Stage) -> Option<u64> {
+        self.us[stage.index()]
+    }
+
+    /// 记录本帧写出档位（X2-30b）：编码由 `Ladder::code` 给出。
+    pub(crate) fn set_ladder(&mut self, code: u8) {
+        self.ladder = code;
+    }
+
+    /// 本帧写出档位编码，0 为默认档。
+    pub(crate) fn ladder(&self) -> u8 {
+        self.ladder
+    }
+
+    /// 整帧耗时：已采样段之和，饱和相加不因异常值回绕。
+    pub(crate) fn total(&self) -> u64 {
+        self.us
+            .iter()
+            .flatten()
+            .fold(0u64, |sum, us| sum.saturating_add(*us))
+    }
+
+    /// 六段齐全：X2-25b 的完整性判据，亦是 X8-06a 按段聚合的前提。
+    pub(crate) fn complete(&self) -> bool {
+        self.us.iter().all(Option::is_some)
+    }
+
+    /// 已采样段数。
+    pub(crate) fn sampled(&self) -> usize {
+        self.us.iter().filter(|us| us.is_some()).count()
     }
 }
 
-/// 最近秩：`rank = ceil(p/100 × n)`（1 起），钳到 `[1, n]`。
-fn rank(sorted: &[u32], p: u32) -> u32 {
-    let n = sorted.len();
-    let r = (p as usize * n).div_ceil(100).max(1).min(n);
-    sorted[r - 1]
-}
-
-/// 定长采样环：写满后覆盖最旧条目，容量与分配在构造期固定。
-pub(crate) struct Ring {
-    slots: Box<[Sample]>,
-    next: usize,
-    len: usize,
-}
-
-impl Ring {
-    pub(crate) fn new() -> Self {
-        Self {
-            slots: vec![Sample::default(); RING_CAP].into_boxed_slice(),
-            next: 0,
-            len: 0,
-        }
-    }
-
-    /// 覆盖写入一格并前移写指针。
-    pub(crate) fn push(&mut self, sample: Sample) {
-        self.slots[self.next] = sample;
-        self.next = (self.next + 1) % RING_CAP;
-        self.len = (self.len + 1).min(RING_CAP);
-    }
-
-    /// 当前样本数（≤ `RING_CAP`）。
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    /// 尚无样本。
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// 按「最旧 → 最新」把指定字段抽到调用方缓冲，返回写入条数。
-    /// 抽取而非借用：分位数需要就地排序，不能改动采样顺序。
-    pub(crate) fn collect<F: Fn(&Sample) -> u32>(&self, pick: F, out: &mut [u32]) -> usize {
-        let n = self.len.min(out.len());
-        let start = (self.next + RING_CAP - n) % RING_CAP;
-        for (i, slot) in out.iter_mut().enumerate().take(n) {
-            *slot = pick(&self.slots[(start + i) % RING_CAP]);
-        }
-        n
-    }
-}
-
-/// 帧度量器：采样环 + 超预算计数 + JSONL 出口。
-pub(crate) struct Meter {
-    ring: Ring,
-    frames: u64,
-    over: u64,
-    log: Option<super::framelog::Log>,
-}
-
-impl Meter {
-    pub(crate) fn new() -> Self {
-        Self {
-            ring: Ring::new(),
-            frames: 0,
-            over: 0,
-            log: super::framelog::Log::from_env(),
-        }
-    }
-
-    /// 记一帧。`sample.frame` 由本方法填写（调用方无需自持序号）。
-    pub(crate) fn note(&mut self, mut sample: Sample) {
-        self.frames = self.frames.wrapping_add(1);
-        sample.frame = self.frames;
-        if sample.over_budget() {
-            self.over = self.over.saturating_add(1);
-        }
-        if let Some(log) = self.log.as_mut() {
-            log.write(&sample);
-        }
-        self.ring.push(sample);
-        if self.frames.is_multiple_of(REPORT_EVERY) {
-            self.report();
-        }
-    }
-
-    /// 指定字段的分位统计（从采样环现算，不缓存）。
-    fn pct(&self, pick: impl Fn(&Sample) -> u32) -> Pct {
-        let mut buf = [0u32; RING_CAP];
-        let n = self.ring.collect(pick, &mut buf);
-        buf[..n].sort_unstable();
-        Pct::of(&buf[..n])
-    }
-
-    /// 输出一条完整报告（节拍到期与退出前各一次）。
-    pub(crate) fn report(&self) {
-        if self.ring.is_empty() {
-            return;
-        }
-        let total = self.pct(Sample::total_us);
-        let layout = self.pct(|s| s.layout_us);
-        let diff = self.pct(Sample::diff_us);
-        let write = self.pct(|s| s.write_us);
-        let flush = self.pct(|s| s.flush_us);
-        let cells = self.pct(|s| s.cells);
-        let bytes = self.pct(|s| s.bytes);
-        log::info!(
-            "engine/frame: 帧 {} 超预算 {} 窗口 {} 总 p50/{} p95/{} 峰/{}us",
-            self.frames,
-            self.over,
-            self.ring.len(),
-            total.p50,
-            total.p95,
-            total.max
-        );
-        log::info!(
-            "engine/frame: 分段 p50/p95/峰 排版 {}/{}/{} 差异 {}/{}/{} 写 {}/{}/{} \
-             flush {}/{}/{}us 单元格 p95/{} 峰/{} 字节 p95/{} 峰/{}",
-            layout.p50,
-            layout.p95,
-            layout.max,
-            diff.p50,
-            diff.p95,
-            diff.max,
-            write.p50,
-            write.p95,
-            write.max,
-            flush.p50,
-            flush.p95,
-            flush.max,
-            cells.p95,
-            cells.max,
-            bytes.p95,
-            bytes.max
-        );
+impl StageSink for Costs {
+    fn stage_cost(&mut self, stage: Stage, cost: Duration) {
+        self.set(stage, cost.as_micros() as u64);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Costs, Stage, StageSink};
+    use std::time::Duration;
 
-    fn sample(total: u32) -> Sample {
-        Sample {
-            frame: 0,
-            layout_us: total / 2,
-            present_us: total - total / 2,
-            write_us: 0,
-            flush_us: 0,
-            cells: 0,
-            bytes: 0,
+    /// 六阶段表须覆盖全部变体且下标即判别值（否则环槽列与聚合串档）。
+    #[test]
+    fn stage_table_covers_all_variants() {
+        assert_eq!(Stage::ALL.len(), Stage::N);
+        for (i, stage) in Stage::ALL.iter().enumerate() {
+            assert_eq!(stage.index(), i, "下标须与判别值一致");
+        }
+        // 逐臂穷举、无通配：新增变体而忘登记时此处编译失败。
+        for stage in Stage::ALL {
+            match stage {
+                Stage::Compose
+                | Stage::Diff
+                | Stage::Encode
+                | Stage::Write
+                | Stage::Flush
+                | Stage::Present => {}
+            }
         }
     }
 
-    /// X8-05a：写满后覆盖最旧，顺序仍为「最旧 → 最新」。
+    /// 名字是 JSONL 键与日志字段，顺序与拼写一并锁定。
     #[test]
-    fn ring_overwrites_oldest_and_keeps_order() {
-        let mut ring = Ring::new();
-        for i in 1..=(RING_CAP as u32 + 5) {
-            ring.push(Sample {
-                frame: u64::from(i),
-                ..Sample::default()
-            });
+    fn names_are_stable_tokens() {
+        let names: Vec<&str> = Stage::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            ["compose", "diff", "encode", "write", "flush", "present"]
+        );
+    }
+
+    /// 未采样不是 0：新容器的每段皆为未知，整帧合计为 0 且不完整。
+    #[test]
+    fn unsampled_stage_is_unknown_not_zero() {
+        let costs = Costs::new();
+        for stage in Stage::ALL {
+            assert_eq!(costs.get(stage), None, "{} 未采样须为 None", stage.name());
         }
-        assert_eq!(ring.len(), RING_CAP, "容量固定，不得增长");
-        let mut out = [0u32; RING_CAP];
-        let n = ring.collect(|s| usat(s.frame), &mut out);
-        assert_eq!(n, RING_CAP);
-        assert_eq!(out[0], 6, "最旧样本为第 6 帧（前 5 帧被覆盖）");
-        assert_eq!(out[RING_CAP - 1], RING_CAP as u32 + 5, "末位为最新帧");
+        assert_eq!(costs.total(), 0);
+        assert_eq!(costs.sampled(), 0);
+        assert!(!costs.complete());
     }
 
-    /// X8-05b：不足容量时按实际条数返回，且不越界。
+    /// 合计只累已采样段：缺段不拖累整帧口径，也不虚构 0。
     #[test]
-    fn ring_collects_partial_window() {
-        let mut ring = Ring::new();
-        ring.push(sample(100));
-        ring.push(sample(200));
-        let mut out = [0u32; RING_CAP];
-        assert_eq!(ring.collect(Sample::total_us, &mut out), 2);
-        assert_eq!(&out[..2], &[100, 200]);
+    fn total_sums_only_sampled_stages() {
+        let mut costs = Costs::new();
+        costs.set(Stage::Compose, 120);
+        costs.set(Stage::Present, 300);
+        assert_eq!(costs.total(), 420);
+        assert_eq!(costs.sampled(), 2);
+        assert!(!costs.complete(), "缺四段不得判齐全");
     }
 
-    /// 目标缓冲小于窗口时只填满缓冲，不得越界写。
+    /// 六段全部可采集：汇聚口落满即判齐全，合计为各段之和。
     #[test]
-    fn ring_collect_respects_smaller_buffer() {
-        let mut ring = Ring::new();
-        for i in 0..10 {
-            ring.push(sample(i));
+    fn sink_collects_every_stage() {
+        let mut costs = Costs::new();
+        for (i, stage) in Stage::ALL.iter().enumerate() {
+            costs.stage_cost(*stage, Duration::from_micros(10 * (i as u64 + 1)));
         }
-        let mut out = [0u32; 4];
-        assert_eq!(ring.collect(Sample::total_us, &mut out), 4);
-        assert_eq!(out, [6, 7, 8, 9], "取最近 4 帧");
+        assert!(costs.complete());
+        assert_eq!(costs.sampled(), Stage::N);
+        assert_eq!(costs.total(), 10 + 20 + 30 + 40 + 50 + 60);
     }
 
-    /// X8-06a：最近秩分位可离线复算。
+    /// 异常大值不得回绕：饱和相加保证整帧口径单调不减。
     #[test]
-    fn percentiles_match_nearest_rank() {
-        let mut values: Vec<u32> = (1..=100).collect();
-        values.sort_unstable();
-        let p = Pct::of(&values);
-        assert_eq!(p.p50, 50);
-        assert_eq!(p.p95, 95);
-        assert_eq!(p.max, 100);
-        assert_eq!(Pct::of(&[]), Pct::default());
-        assert_eq!(Pct::of(&[7]), Pct {
-            p50: 7,
-            p95: 7,
-            max: 7
-        });
+    fn total_saturates_on_extreme_costs() {
+        let mut costs = Costs::new();
+        costs.set(Stage::Compose, u64::MAX);
+        costs.set(Stage::Present, u64::MAX);
+        assert_eq!(costs.total(), u64::MAX);
     }
 
-    /// 单帧总时长 = 排版 + draw；超预算以 8ms 为界，边界值不判超。
+    /// 档位不是阶段：它不参与合计、不参与完整性，只随帧留存（X2-30b）。
     #[test]
-    fn budget_boundary_is_inclusive() {
-        let at = sample(8_000);
-        assert_eq!(at.total_us(), 8_000);
-        assert!(!at.over_budget(), "恰好等于预算不算超");
-        assert!(sample(8_001).over_budget());
-    }
-
-    /// 差异段为差值且不下溢（计时抖动时 write+flush 可能大于 present）。
-    #[test]
-    fn diff_saturates_on_clock_jitter() {
-        let s = Sample {
-            present_us: 100,
-            write_us: 80,
-            flush_us: 30,
-            ..Sample::default()
-        };
-        assert_eq!(s.diff_us(), 0, "不得下溢成巨值");
-    }
-
-    /// 帧序号由 Meter 自增，与采样内容无关。
-    #[test]
-    fn meter_numbers_frames_monotonically() {
-        let mut meter = Meter::new();
-        assert!(meter.log.is_none(), "未开启环境变量时不得落盘");
-        for _ in 0..3 {
-            meter.note(Sample::default());
-        }
-        assert_eq!(meter.frames, 3);
-        let mut out = [0u32; RING_CAP];
-        let n = meter.ring.collect(|s| usat(s.frame), &mut out);
-        assert_eq!(&out[..n], &[1, 2, 3]);
-    }
-
-    /// 超预算计数只累加超过 8ms 的帧。
-    #[test]
-    fn meter_counts_over_budget_frames() {
-        let mut meter = Meter::new();
-        meter.note(sample(1_000));
-        meter.note(sample(9_000));
-        assert_eq!(meter.over, 1);
-    }
-
-    /// 环形缓冲不随帧数增长：3 倍容量后仍只保留最近 `RING_CAP` 帧。
-    #[test]
-    fn meter_memory_does_not_grow() {
-        let mut meter = Meter::new();
-        for _ in 0..RING_CAP * 3 {
-            meter.note(Sample::default());
-        }
-        assert_eq!(meter.ring.len(), RING_CAP);
-        assert_eq!(meter.frames, (RING_CAP * 3) as u64);
+    fn ladder_is_not_a_stage() {
+        let mut costs = Costs::new();
+        assert_eq!(costs.ladder(), 0, "默认档编码为 0");
+        costs.set(Stage::Compose, 100);
+        costs.set_ladder(3);
+        assert_eq!(costs.ladder(), 3);
+        assert_eq!(costs.total(), 100, "档位不得计入耗时");
+        assert_eq!(costs.sampled(), 1);
+        assert!(!costs.complete(), "档位不得影响完整性");
     }
 }

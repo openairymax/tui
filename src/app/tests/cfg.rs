@@ -20,7 +20,6 @@ fn seed_model(name: &str) {
         base_url: "http://127.0.0.1:8080/v1".to_string(),
         model_id: "gpt-test".to_string(),
         api_key_env: "MODEL_1_API_KEY".to_string(),
-        extra_headers: String::new(),
         ..Default::default()
     };
     let think = crate::models_cfg::ThinkCfg {
@@ -31,8 +30,7 @@ fn seed_model(name: &str) {
 }
 
 fn app() -> App {
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    App::new("agents/main.agent.yaml", gw)
+    App::new("agents/main.agent.yaml")
 }
 
 #[test]

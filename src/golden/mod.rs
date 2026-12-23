@@ -9,34 +9,37 @@
 // 用户目录）+ 离线网关地址（构造期无网络 IO，主循环不参与渲染）。
 
 mod approval;
+mod baseline;
+mod bench;
 mod boot;
 mod degrade;
 mod error;
 mod evolution;
 mod input;
+mod mem;
 mod observe;
 mod panels;
 mod perf;
 mod progress;
+mod rich;
+mod sample;
 mod scroll;
 mod selfhost;
 mod size;
 mod stream;
 mod theme;
+mod timeline;
+mod transcript;
 
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use crate::app::{App, MessageRole};
-use crate::client::GatewayClient;
 
 /// 标准视口宽（100 列：宽屏分支全部展开，与 §6.9 断点 46/52/72/80 兼容）。
 pub(crate) const W: u16 = 100;
 /// 标准视口高。
 pub(crate) const H: u16 = 32;
-
-/// 不可达端口：客户端只做构造，不发起连接；用于隔离任何真实网关。
-const GW: &str = "http://127.0.0.1:9";
 
 /// 测试夹具：持有临时 AIRY_HOME 守卫（串行化 ENV_LOCK）与真实应用状态。
 /// 守卫必须在断言 panic 时也能清理环境，因此由结构体 Drop 负责。
@@ -49,8 +52,7 @@ impl Fixture {
     /// `tag` 仅用于临时目录前缀，便于排查残留。
     pub(crate) fn new(tag: &str) -> Self {
         let home = crate::test_env::Home::new(tag);
-        let gw = GatewayClient::new(GW).expect("离线网关客户端");
-        let mut app = App::new("agents/main.agent.yaml", gw);
+        let mut app = App::new("agents/main.agent.yaml");
         // 首次启动时 `WizardState::new` 会因临时 HOME 缺少 model.yaml 置位，
         // 向导会全屏接管渲染；golden 断言的是常规界面，故显式关闭。
         app.wizard.active = false;
@@ -97,25 +99,38 @@ impl Screen {
 /// 续格被置为空格；若逐格拼接，中文会被拆成「当 前」而令所有子串断言
 /// 失效。这里以符号显示宽度为步长跳读续格，还原用户真正看到的文本。
 pub(crate) fn draw(app: &mut App, w: u16, h: u16) -> Screen {
-    use unicode_width::UnicodeWidthStr;
-
     let mut term = Terminal::new(TestBackend::new(w, h)).expect("测试终端");
     term.draw(|f| crate::present::render(f, app))
         .expect("渲染一帧");
-    let buf = term.backend().buffer();
-    let rows = (0..h)
+    let rows = rows_of(term.backend().buffer(), w, h);
+    Screen { rows }
+}
+
+/// 渲染一帧并返回整屏缓冲，供相位剖析复用同一条绘制路径。
+pub(crate) fn frame_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("测试终端");
+    term.draw(|f| crate::present::render(f, app))
+        .expect("渲染一帧");
+    term.backend().buffer().clone()
+}
+
+/// 从帧缓冲提取逐行文本，供 `draw` 与基线采集共用（避免两处各写一份
+/// 宽度推进逻辑而漂移）。
+pub(crate) fn rows_of(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> Vec<String> {
+    use crate::engine::grid;
+
+    (0..h)
         .map(|y| {
             let mut line = String::new();
             let mut x = 0u16;
             while x < w {
                 let sym = buf[(x, y)].symbol();
                 line.push_str(sym);
-                x += (UnicodeWidthStr::width(sym).max(1)) as u16;
+                x += (grid::width(sym).max(1)) as u16;
             }
             line.trim_end().to_string()
         })
-        .collect();
-    Screen { rows }
+        .collect()
 }
 
 /// 追加一条对话消息（走真实 sanitize/截断/记账路径）。

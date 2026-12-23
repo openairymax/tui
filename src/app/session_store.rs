@@ -6,9 +6,10 @@
 // 会话布局落盘与历史还原（0.1.21 D-14）。
 //
 // sessions.json 只存布局——每个会话的稳定标识 conv 与标题，不存消息正文：
-// 正文的唯一权威是 mem_d（与 CLI 同一记忆库），TUI 写入时以 metadata.conv
-// 归属会话。布局与内容职责分离，避免第二份历史副本；删掉 sessions.json
-// 也不丢对话——启动水合完成后按 conv 从 mem_d 重建各 tab 的消息。
+// 正文的唯一权威是 mem_d（与 CLI 同一记忆库），运行侧写入时以
+// metadata.conv 归属会话。布局与内容职责分离，避免第二份历史副本；删掉
+// sessions.json 也不丢对话——启动水合完成后按 conv 从 mem_d 重建各 tab 的
+// 消息。TUI 侧只读（0.1.21 X1-28a），写记忆归运行侧机制。
 
 use super::*;
 
@@ -24,6 +25,27 @@ pub(super) const TABS_MAX: usize = 9;
 
 /// conv 序号（同毫秒内多次新建会话的唯一性来源）。
 static CONV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 原子落盘：同目录临时文件写完并 fsync 后再 rename 覆盖。断电或崩溃
+/// 只会留下完整的旧布局或完整的临时文件，不会出现半截 JSON；rename
+/// 成功后同步父目录，使目录项本身也落到稳定存储上（Unix 语义）。
+fn write_atomic(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = p.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, p)?;
+    #[cfg(unix)]
+    if let Some(dir) = p.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SessionsFile {
@@ -45,8 +67,8 @@ struct TabDto {
 }
 
 /// 生成会话标识：毫秒时间 + 进程内序号。非密码学用途，只求跨进程唯一。
-/// 该值与 run 请求的 session_id 同源：agent_d 按此归属落库，重启后按
-/// conv 还原会话（D-14），故沿用 gateway 认的 `sess_` 前缀。
+/// sess_ 前缀同时是 agent_d 对客户端会话 ID 的契约，布局与记忆归属共用
+/// 该值（metadata.conv），因此同一标识在 tab、请求与检查点三处一致。
 pub(super) fn new_conv() -> String {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -71,12 +93,19 @@ fn rebuild(recs: &[MemoryRecord], seq: &mut u64) -> VecDeque<ChatMessage> {
             content: r.content.clone(),
             timestamp: r.timestamp.clone(),
             id: *seq,
-            // 水合正文全部属于历史回合（IS-24）：早于任何在线回合。
-            turn: ChatMessage::HIST_TURN,
             original_bytes: r.content.len(),
         });
     }
     out
+}
+
+/// 记忆角色 → 消息角色（未知角色（system/工具）不上屏，与 [`rebuild`] 同口径）。
+fn role_of(role: &str) -> Option<MessageRole> {
+    match role {
+        "user" => Some(MessageRole::User),
+        "assistant" => Some(MessageRole::Agent),
+        _ => None,
+    }
 }
 
 /// 把记忆记录按 conv 分组（组内旧→新，组间最近活跃在前）。
@@ -98,26 +127,37 @@ fn group_by_conv(recent: Vec<MemoryRecord>) -> Vec<(String, Vec<MemoryRecord>)> 
 }
 
 impl App {
-    /// 当前会话标识（空布局懒生成；生成即落盘，崩溃也不丢归属）。
-    /// 同一值既作 run 请求的 session_id，也作落库记录 metadata.conv。
-    pub(crate) fn ensure_conv(&mut self) -> String {
+    /// 当前会话标识：首轮分配后跨轮稳定，同时作为请求 session_id 与
+    /// 记忆归属 conv。同一 tab 的多轮由此落到同一会话，检查点不因换轮
+    /// 而分裂；跨 tab / 跨进程由 new_conv 的时间与序号保证不复用。
+    pub(super) fn current_conv(&mut self) -> String {
         let i = self.current_tab_index();
-        let need = self
-            .session_tabs
-            .get(i)
-            .map(|t| t.conv.is_empty())
-            .unwrap_or(false);
-        if need {
-            let conv = new_conv();
-            if let Some(t) = self.session_tabs.get_mut(i) {
-                t.conv = conv;
+        let mut fresh = false;
+        let conv = match self.session_tabs.get_mut(i) {
+            Some(t) if t.conv.starts_with("sess_") => t.conv.clone(),
+            Some(t) => {
+                // 空标识或旧布局的 conv_ 前缀在此一次性迁移：agent_d 只
+                // 接受 sess_ 前缀，沿用旧值会让本轮落库归属到另一个标识。
+                t.conv = new_conv();
+                fresh = true;
+                t.conv.clone()
             }
+            None => new_conv(),
+        };
+        if fresh {
             self.persist_tabs();
         }
+        conv
+    }
+
+    /// 只读会话标识：已分配（sess_ 前缀）才返回，绝不在读路径上铸造新标识。
+    /// 全新 tab 首轮尚无正文可隔离，返回 None 交由调用方按全局口径召回；
+    /// 一旦 start_turn 分配了身份，后续轮次即按该 conv 过滤。
+    pub(super) fn active_conv(&self) -> Option<String> {
         self.session_tabs
-            .get(i)
+            .get(self.current_tab_index())
             .map(|t| t.conv.clone())
-            .unwrap_or_default()
+            .filter(|c| c.starts_with("sess_"))
     }
 
     /// 会话布局落盘：只写 conv + 标题，不写消息正文。无标识的 tab 在此
@@ -163,7 +203,7 @@ impl App {
         }
         match serde_json::to_string(&SessionsFile { current, tabs }) {
             Ok(s) => {
-                if let Err(e) = std::fs::write(&p, s) {
+                if let Err(e) = write_atomic(&p, s.as_bytes()) {
                     log::warn!("persist_tabs: write {} failed: {}", p.display(), e);
                 }
             }
@@ -181,7 +221,19 @@ impl App {
         let doc: SessionsFile = match serde_json::from_str(&raw) {
             Ok(t) => t,
             Err(e) => {
-                log::warn!("restore_tabs: parse {} failed: {}", p.display(), e);
+                /* 损坏文件改名为 .corrupt 备份后再交回初始布局：既保留现场
+                 * 供排查/手工恢复，也避免下一次 persist 直接覆盖掉唯一副本。 */
+                let bak = p.with_extension("json.corrupt");
+                let _ = std::fs::remove_file(&bak);
+                match std::fs::rename(&p, &bak) {
+                    Ok(()) => log::warn!(
+                        "restore_tabs: parse {} failed: {}; 备份到 {}",
+                        p.display(),
+                        e,
+                        bak.display()
+                    ),
+                    Err(_) => log::warn!("restore_tabs: parse {} failed: {}", p.display(), e),
+                }
                 return;
             }
         };
@@ -231,7 +283,9 @@ impl App {
         if !self.replay.is_empty() {
             return false;
         }
-        let recent = self.memory.recent(crate::memory::HYDRATE_LIMIT);
+        // P1-3：镜像已按会话分段水合（每段 1000 条），还原必须读全量窗口，
+        // 否则又按 1000 条截断，早期 tab 依旧缺段。
+        let recent = self.memory.recent(usize::MAX);
         if recent.is_empty() {
             return false;
         }
@@ -270,6 +324,74 @@ impl App {
         log::info!("restore_history: 经 mem_d 还原 {} 个会话", filled);
         true
     }
+
+    /// 顶部前插更早一页（X8-03a）：以当前最早一条消息为锚点，把镜像里
+    /// 严格更早的记录补到队首。
+    ///
+    /// 找不到锚点（如本会话消息尚未落库）就保持原样——宁可少显示旧段，
+    /// 也不重复显示同一轮；记录身份（正文 + 时间戳）去重吸收分页游标在
+    /// 删除后的重复段。返回前插条数，>0 时冻结一次底部跟随增长，使视口
+    /// 停在读者正在看的位置（X8-03b）。
+    pub(super) fn prepend_older_page(&mut self, conv: &str) -> usize {
+        let recs = self.memory.records_of(conv);
+        if recs.is_empty() {
+            return 0;
+        }
+        let i = self.current_tab_index();
+        let live = self.session_tabs.get(i).is_some_and(|t| t.conv == conv);
+        let queue: &mut VecDeque<ChatMessage> = if live {
+            &mut self.messages
+        } else {
+            match self.session_tabs.get_mut(i) {
+                Some(t) if t.conv == conv => &mut t.messages,
+                _ => return 0,
+            }
+        };
+        let Some(head) = queue.front() else {
+            return 0;
+        };
+        let (head_role, head_text) = (head.role, head.content.as_str());
+        let Some(anchor) = recs.iter().position(|r| {
+            role_of(&r.role).is_some_and(|role| role == head_role) && r.content == head_text
+        }) else {
+            return 0;
+        };
+        if anchor == 0 {
+            return 0;
+        }
+        let seen: std::collections::HashSet<(&str, &str)> = queue
+            .iter()
+            .map(|m| (m.content.as_str(), m.timestamp.as_str()))
+            .collect();
+        let mut seq = self.msg_seq;
+        let mut older: Vec<ChatMessage> = Vec::new();
+        for r in &recs[..anchor] {
+            let Some(role) = role_of(&r.role) else {
+                continue;
+            };
+            if seen.contains(&(r.content.as_str(), r.timestamp.as_str())) {
+                continue;
+            }
+            seq += 1;
+            older.push(ChatMessage {
+                role,
+                content: r.content.clone(),
+                timestamp: r.timestamp.clone(),
+                id: seq,
+                original_bytes: r.content.len(),
+            });
+        }
+        let n = older.len();
+        for m in older.into_iter().rev() {
+            queue.push_front(m);
+        }
+        if n > 0 {
+            self.msg_seq = seq;
+            self.follow_freeze_once = true;
+        }
+        log::debug!("memory: prepend {n} older records conv={conv:?}");
+        n
+    }
 }
 
 #[cfg(test)]
@@ -307,7 +429,27 @@ mod tests {
         let a = new_conv();
         let b = new_conv();
         assert_ne!(a, b);
-        assert!(a.starts_with("sess_"));
+        assert!(a.starts_with("sess_"), "会话标识即请求 session_id");
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_layout() {
+        let dir = std::env::temp_dir().join(format!(
+            "airy_tui_store_{}_{}",
+            std::process::id(),
+            CONV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sessions.json");
+        write_atomic(&p, br#"{"current":0,"tabs":[{"conv":"sess_a"}]}"#).unwrap();
+        write_atomic(&p, br#"{"current":0,"tabs":[{"conv":"sess_b"}]}"#).unwrap();
+        let got = std::fs::read_to_string(&p).unwrap();
+        assert!(got.contains("sess_b"), "后写覆盖先写");
+        assert!(
+            !dir.join("sessions.json.tmp").exists(),
+            "临时文件在 rename 后不应残留"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

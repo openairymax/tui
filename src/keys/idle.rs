@@ -14,10 +14,22 @@ use super::util::{read_only_panel, truncate_str};
 use super::Flow;
 
 use crate::app::{ActivePanel, App, MessageRole};
-use crate::gccp::TaskControl;
 
 /// 空闲态按键分派。返回 `Exit` 时调用方立即退出主循环（终端守卫 Drop 还原）。
 pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
+    // 动作表统一入口（X5-08）：审批决议、半页滚动、滚轮捕获，键盘与
+    // 鼠标共用同一落地路径；向导独占键盘，不经过此表。
+    if !app.wizard.active {
+        if let Some(action) = super::util::action_of(app, &key) {
+            app.apply_action(action);
+            return Ok(Flow::Continue);
+        }
+    }
+    // 键位模式导航（X5-03a）：vi/emacs 双模只映射导航，落地与滚动键同源。
+    if let Some(nav) = super::util::nav_of(app, &key) {
+        app.apply_nav(nav);
+        return Ok(Flow::Continue);
+    }
     match key.code {
         KeyCode::Char('c') | KeyCode::Char('C')
             if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
@@ -44,18 +56,12 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
                 app.exit_task_mode();
             }
         }
-        // Ctrl+Z：暂停/恢复后台请求等待（请求继续在网关执行）
-        KeyCode::Char('z') | KeyCode::Char('Z')
-            if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
+        // Ctrl+O：打开全量会话视图（X8-04a），全屏只读回放整个会话，
+        // 与对话区滚动互不影响；再次 Ctrl+O 或 Esc 返回。
+        KeyCode::Char('o') | KeyCode::Char('O')
+            if key.modifiers.contains(event::KeyModifiers::CONTROL) && !app.wizard.active =>
         {
-            if app.is_busy() {
-                info!("User pressed Ctrl+Z, toggling pause");
-                if app.task_control == TaskControl::Paused {
-                    app.resume_task();
-                } else {
-                    app.pause_task();
-                }
-            }
+            app.toggle_transcript();
         }
         // 首次启动向导激活：按键全部交给向导
         // （↑↓ 移动 · 1-3 直达 · Enter 确认/编辑 · Esc 跳过/返回）
@@ -103,16 +109,10 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         KeyCode::Esc if app.ime_visible() => {
             app.ime_cancel();
         }
-        // §6.5 #3：有待审批时 Esc 等同拒绝（fail-closed 语义）
-        KeyCode::Esc if !app.approvals.is_empty() => {
-            app.approve_request("deny");
-        }
+        // 有待审批时 Esc 等同拒绝已上收动作表（X5-08），此处不再重复。
         KeyCode::Esc if app.active_panel != ActivePanel::Chat => {
             debug!("Panel: Esc → return to Chat");
             app.active_panel = ActivePanel::Chat;
-            // 与 toggle_panel 同源：离开 Board/Events 必须停 SSE，
-            // 否则订阅泄漏，后台持续收流（空闲态 Esc 路径）。
-            app.stop_hall_watch();
         }
         KeyCode::F(1) => {
             debug!("Panel: toggle Help");
@@ -136,16 +136,14 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         }
         KeyCode::F(6) => {
             debug!("Panel: toggle Board");
-            // 进入看板：强制立即刷新 + 订阅 hall.watch SSE 推送
+            // 进入看板：强制立即刷新（查询节拍提前到下一帧）
             app.active_panel = ActivePanel::Board;
             app.force_hall_refresh();
-            app.start_hall_watch();
         }
         KeyCode::F(7) => {
             debug!("Panel: toggle Events");
             app.active_panel = ActivePanel::Events;
             app.force_hall_refresh();
-            app.start_hall_watch();
         }
         // F8：切换到 CLI（airy_cli）——恢复终端后 exec 替换进程
         KeyCode::F(8) => {
@@ -230,18 +228,23 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
             // 后台请求已发出 → 立即交还主循环：此后按键由 busy_key 分派
             //   - thinking... 动效与流式上屏由主循环按 L4 节拍成帧
             //   - 回复到达/流式增量/审批待决议由主循环 poll_pending 消费
-            //   - Ctrl+X 中止 / Ctrl+Z 暂停（等待期间可人工控制）
+            //   - Ctrl+X 中止（等待期间可人工控制）
             //   - 任务完成后插入对话队列由主循环逐条提交（单 pending 槽，
             //     每条等其完成再处理下一条，逻辑链连续不割裂）
             return Ok(Flow::Continue);
         }
         // ── 输入编辑：光标感知（readline 风格）──
         KeyCode::Tab => {
-            // Tab 补全：/ 命令 + 技能名（仅对话面板）
-            if app.active_panel == ActivePanel::Chat {
+            // Tab 双义（X5-01）：输入栏有内容时补全 / 命令与技能名；
+            // 其余情况（空输入、或焦点在正文/列表）在焦点环上前移。
+            if app.active_panel == ActivePanel::Chat && app.focus_is_input() && !app.input.is_empty()
+            {
                 app.tab_complete();
+            } else {
+                app.focus_step(false);
             }
         }
+        KeyCode::BackTab => app.focus_step(true),
         KeyCode::Backspace => {
             // 删除光标前一个字符（IME 拼音态：删拼音缓冲）
             if !app.ime_backspace() {
@@ -269,15 +272,24 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
             }
         }
         KeyCode::Home => {
-            // Alt+Home：视口滚动到顶（Home 光标语义不变，§15.5.1）
-            if key.modifiers.contains(event::KeyModifiers::ALT) {
+            // 看板：Home 跳到首行（X3-12b 越界夹取，不回绕）
+            if app.active_panel == ActivePanel::Board
+                && !key.modifiers.contains(event::KeyModifiers::ALT)
+            {
+                crate::panels::board::nav(app, key);
+            } else if key.modifiers.contains(event::KeyModifiers::ALT) {
+                // Alt+Home：视口滚动到顶（Home 光标语义不变，§15.5.1）
                 app.scroll_top();
             } else {
                 app.cursor_home();
             }
         }
         KeyCode::End => {
-            if key.modifiers.contains(event::KeyModifiers::ALT) {
+            if app.active_panel == ActivePanel::Board
+                && !key.modifiers.contains(event::KeyModifiers::ALT)
+            {
+                crate::panels::board::nav(app, key);
+            } else if key.modifiers.contains(event::KeyModifiers::ALT) {
                 // Alt+End：视口滚动到底（最新消息）
                 app.scroll_bottom();
             } else if app.input.is_empty() {
@@ -290,8 +302,12 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         KeyCode::Char('a') | KeyCode::Char('A')
             if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
         {
-            // Ctrl+A：光标到输入开头
-            app.cursor_home();
+            // Ctrl+A：看板下全选/全不选（tree 多选，X3-14）；其余面板光标到输入开头
+            if app.active_panel == ActivePanel::Board {
+                crate::panels::board::nav(app, key);
+            } else {
+                app.cursor_home();
+            }
         }
         KeyCode::Char('e') | KeyCode::Char('E')
             if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
@@ -345,14 +361,7 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         {
             app.open_selfhost();
         }
-        // Ctrl+M：鼠标滚轮捕获会话级开关（0.1.18 B11，默认开；
-        // 终端序列由 run_app 循环头的唯一执行点发送）
-        KeyCode::Char('m') | KeyCode::Char('M')
-            if key.modifiers.contains(event::KeyModifiers::CONTROL) =>
-        {
-            let on = app.toggle_mouse_capture();
-            info!("Mouse capture: {}", if on { "ON" } else { "OFF" });
-        }
+        // Ctrl+M 滚轮捕获开关已上收动作表（X5-08），本处不再保留副本。
         // Alt+O：展开/折叠全部长系统消息（0.1.7 折叠与滚动解耦，
         // 滚动基于稳定折叠视图；B4 起该功能从 Alt+E 迁至 Alt+O）
         KeyCode::Char('o') | KeyCode::Char('O')
@@ -363,6 +372,10 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         KeyCode::Char(c) if app.active_panel == ActivePanel::Board => {
             // F6 看板：0=全部 · 1-6=状态过滤（completed/running/pending/scheduled/failed/canceled）
             match c {
+                // Space：切换当前行多选标记（交 tree 组件折算，X3-14）
+                ' ' => {
+                    crate::panels::board::nav(app, key);
+                }
                 '0' => app.board_set_filter(""),
                 '1' => app.board_set_filter("completed"),
                 '2' => app.board_set_filter("running"),
@@ -387,19 +400,10 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
                 _ => {}
             }
         }
-        KeyCode::Char(c) if app.active_panel == ActivePanel::Focus => {
-            // 检索命中跳转（IS-17）：焦点视图只读，n/p 在命中列表内前进/后退
-            match c {
-                'n' | 'N' => app.find_step(true),
-                'p' | 'P' => app.find_step(false),
-                _ => {}
-            }
-        }
         KeyCode::Char(c) if app.active_panel == ActivePanel::Chat => {
             // 普通字符插入到光标位置（IME 拼音态：先经拼音输入法）。
-            // 仅对话面板可写入共享输入；只读面板（Help/Config/Logs/
-            // Memory/Plugins）不汇入输入框，Board/Events 由上方数字
-            // 过滤分支消费、不落入此处。
+            // 焦点在正文时先收回输入栏（X5-01）：可见字符永不落空。
+            app.focus_input();
             if !app.ime_input_char(c) {
                 app.input_insert_char(c);
             }
@@ -408,7 +412,8 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
             // F6/F7 面板：↑ 移动选中光标（循环）；F3 日志面板滚动；
             // 思考链/焦点视图滚动；其余场景滚对话/浏览历史
             if app.active_panel == ActivePanel::Board {
-                app.board_cursor_up();
+                // 看板：按键经 table 组件折算（X3-04c），选中序与渲染同源
+                crate::panels::board::nav(app, key);
             } else if app.active_panel == ActivePanel::Events {
                 app.events_cursor_up();
             } else if app.active_panel == ActivePanel::Logs {
@@ -437,7 +442,8 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         }
         KeyCode::Down => {
             if app.active_panel == ActivePanel::Board {
-                app.board_cursor_down();
+                // 看板：按键经 table 组件折算（X3-04c），选中序与渲染同源
+                crate::panels::board::nav(app, key);
             } else if app.active_panel == ActivePanel::Events {
                 app.events_cursor_down();
             } else if app.active_panel == ActivePanel::Logs {

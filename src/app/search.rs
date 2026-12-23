@@ -3,281 +3,185 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 会话全文检索（IS-17 / X8-04）。
+// 全文会话检索状态（0.1.21 X8-04b）：查询串、命中行表与当前命中游标。
 //
-// 消息表是屏幕上唯一的会话记录，alt-screen 又占走终端自身回滚：导出解决
-// 「带走」，本模块解决「找回」。检索面直接扫落屏消息表（含工具调用与结果），
-// 不另建倒排索引——表上限 2,000 条、单条 64KiB 折叠，一次全表子串扫描最坏
-// 几 MB；另建索引只会多一份可能与消息表不同步的真相源。
-//
-// 大小写折叠只做 ASCII：`to_ascii_lowercase` 逐字节等长，命中偏移可直接映射
-// 回原文；Unicode 大小写折叠会改变字节长度（`İ` / `ß` 一类），偏移随即错位，
-// 故非 ASCII 段按精确匹配——CJK 无大小写，实际不受影响。
+// 索引按「会话版本（消息条数 + 末条长度）＋ 渲染宽度」失效：宽度变了
+// 折行位置就变，行号不再指向同一处；末条长度覆盖流式追加——只比条数
+// 会让正在生长的回复永远命中旧行号。索引文本只在失效时重建一次，
+// 逐键输入只重跑匹配，输入延迟与会话规模解耦。
 
-use super::*;
-use crate::app::export::role_tag;
-use std::collections::VecDeque;
+use crate::budget::MAX_SEARCH_HITS;
+use crate::engine::search::hit_lines;
 
-/// 单条命中：只留定位与摘要，正文仍在消息表里（不复制，长会话不翻倍内存）。
-pub struct Hit {
-    pub id: u64,
-    pub role: MessageRole,
-    pub stamp: String,
-    /// 本条消息内的命中次数（同一消息可能多处命中）。
-    pub matches: u32,
-    /// 命中处上下文（单行，两侧溢出处标 …）。
-    pub snippet: String,
+/// 索引失效键：消息条数、渲染宽度、末条内容长度。
+type IndexKey = (usize, u16, usize);
+
+/// 检索状态（默认关闭、空查询）。
+#[derive(Default)]
+pub struct Search {
+    /// 搜索框是否在场（仅在全文会话视图内可用）。
+    pub open: bool,
+    /// 查询串（逐字符追加，Backspace 退格）。
+    pub query: String,
+    /// 命中行号（自顶 0 起，升序）。
+    pub hits: Vec<u32>,
+    /// 当前命中下标（`hits` 内）。
+    pub cur: usize,
+    /// 待跳转：查询变化时置位，由渲染在索引重建后兑现——首帧索引尚空，
+    /// 键位面算不出目标行，跳转只能推到索引可用之后。
+    pub pending: bool,
+    /// 索引文本：已物化的整段会话行。
+    lines: Vec<String>,
+    /// 当前索引的失效键。
+    key: Option<IndexKey>,
 }
 
-/// 命中处上下文：前 14 字、后 44 字，换行/制表压成空格。
-fn snippet_of(text: &str, at: usize) -> String {
-    const BEFORE: usize = 14;
-    const AFTER: usize = 44;
-    let start = text[..at]
-        .char_indices()
-        .rev()
-        .nth(BEFORE)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let end = text[at..]
-        .char_indices()
-        .nth(AFTER)
-        .map(|(i, _)| at + i)
-        .unwrap_or(text.len());
-    let mut out = String::with_capacity(end - start + 4);
-    if start > 0 {
-        out.push('…');
+impl Search {
+    /// 打开搜索框：清空上一次查询与游标，保留已建索引（同一会话内免重建）。
+    pub(crate) fn open(&mut self) {
+        self.open = true;
+        self.query.clear();
+        self.hits.clear();
+        self.cur = 0;
     }
-    for ch in text[start..end].chars() {
-        out.push(if ch.is_control() { ' ' } else { ch });
-    }
-    if end < text.len() {
-        out.push('…');
-    }
-    out
-}
 
-/// 全表扫描：按消息顺序返回命中（不排序、不重排），空关键词返回空表。
-pub(super) fn scan(messages: &VecDeque<ChatMessage>, needle: &str) -> Vec<Hit> {
-    let needle = needle.trim();
-    if needle.is_empty() {
-        return Vec::new();
+    /// 关闭搜索框并丢弃查询与命中；索引保留给下次打开复用。
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.hits.clear();
+        self.cur = 0;
+        self.pending = false;
     }
-    let needle_lower = needle.to_ascii_lowercase();
-    let mut hits = Vec::new();
-    for m in messages {
-        let hay = m.content.to_ascii_lowercase();
-        let Some(first) = hay.find(&needle_lower) else {
-            continue;
-        };
-        hits.push(Hit {
-            id: m.id,
-            role: m.role,
-            stamp: m.timestamp.clone(),
-            matches: hay.matches(&needle_lower).count() as u32,
-            snippet: snippet_of(&m.content, first),
-        });
-    }
-    hits
-}
 
-impl App {
-    /// `/find [关键词]`：带参数重开检索并跳到首处；不带参数在命中内前进一处。
-    pub(super) fn cmd_find(&mut self, arg: &str) {
-        let arg = arg.trim();
-        let step = if !arg.is_empty() {
-            self.search_needle = arg.to_string();
-            self.search_hits = scan(&self.messages, arg);
-            self.search_at = 0;
-            0
-        } else if self.search_needle.is_empty() {
-            self.toast("用法：/find <关键词>；再次 /find 跳到下一处");
+    /// 追加一个字符并重跑匹配。
+    pub(crate) fn push(&mut self, c: char) {
+        self.query.push(c);
+        self.pending = true;
+        self.recompute();
+    }
+
+    /// 退格；空查询时无动作。
+    pub(crate) fn pop(&mut self) {
+        if self.query.pop().is_some() {
+            self.pending = true;
+            self.recompute();
+        }
+    }
+
+    /// 索引是否需要重建（会话或宽度变化）。
+    pub(crate) fn stale(&self, msgs: usize, width: u16, last_len: usize) -> bool {
+        self.key != Some((msgs, width, last_len))
+    }
+
+    /// 重建索引文本并重跑匹配。
+    pub(crate) fn reindex(&mut self, key: IndexKey, lines: Vec<String>) {
+        self.key = Some(key);
+        self.lines = lines;
+        self.recompute();
+    }
+
+    /// 用当前索引重跑匹配；查询为空即清空命中。
+    fn recompute(&mut self) {
+        self.hits = hit_lines(&self.lines, &self.query, MAX_SEARCH_HITS);
+        if self.cur >= self.hits.len() {
+            self.cur = 0;
+        }
+    }
+
+    /// 跳到下一条命中（循环）；无命中不动作。
+    pub(crate) fn next(&mut self) {
+        if self.hits.is_empty() {
             return;
+        }
+        self.cur = (self.cur + 1) % self.hits.len();
+    }
+
+    /// 跳到上一条命中（循环）；无命中不动作。
+    pub(crate) fn prev(&mut self) {
+        if self.hits.is_empty() {
+            return;
+        }
+        self.cur = if self.cur == 0 {
+            self.hits.len() - 1
         } else {
-            1
+            self.cur - 1
         };
-        if self.search_hits.is_empty() {
-            let note = format!("未找到「{}」", self.search_needle);
-            self.toast(note);
-            return;
-        }
-        self.show_hit(step);
     }
 
-    /// 命中游标步进（焦点视图内 n/p 调用，循环）。
-    pub fn find_step(&mut self, forward: bool) {
-        if self.search_hits.is_empty() {
-            self.toast("当前没有检索结果；先 /find <关键词>");
-            return;
-        }
-        let n = self.search_hits.len();
-        self.show_hit(if forward { 1 } else { n - 1 });
-    }
-
-    /// 打开第 `step` 个命中（相对当前游标）：焦点视图定位到该消息并滚到命中行。
-    fn show_hit(&mut self, step: usize) {
-        let n = self.search_hits.len();
-        if n == 0 {
-            return;
-        }
-        self.search_at = (self.search_at + step) % n;
-        let Some(hit) = self.search_hits.get(self.search_at) else {
-            return;
-        };
-        let (id, role, stamp, matches, snippet) = (
-            hit.id,
-            hit.role,
-            hit.stamp.clone(),
-            hit.matches,
-            hit.snippet.clone(),
-        );
-        let Some(msg) = self.messages.iter().find(|m| m.id == id).cloned() else {
-            // 消息已被上限淘汰：命中表与消息表重新同源，不指向已不存在的行
-            self.search_hits = scan(&self.messages, &self.search_needle);
-            self.search_at = 0;
-            self.toast("命中消息已被会话上限淘汰，检索结果已刷新");
-            return;
-        };
-        self.focus_msg = Some(msg);
-        self.focus_scroll = 0;
-        self.focus_anchor = Some(self.search_needle.clone());
-        self.active_panel = ActivePanel::Focus;
-        let note = format!(
-            "「{}」{}/{} · {} {} · 本条 {} 次 · {} · n/p 跳转",
-            self.search_needle,
-            self.search_at + 1,
-            n,
-            stamp,
-            role_tag(role),
-            matches,
-            snippet
-        );
-        self.toast(note);
+    /// 当前命中行号（跳转目标）。
+    pub(crate) fn anchor(&self) -> Option<u32> {
+        self.hits.get(self.cur).copied()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Search;
 
-    fn msg(id: u64, role: MessageRole, content: &str) -> ChatMessage {
-        ChatMessage {
-            role,
-            content: content.to_string(),
-            timestamp: format!("10:00:{id:02}"),
-            id,
-            turn: 0,
-            original_bytes: content.len(),
-        }
+    fn ready(lines: &[&str]) -> Search {
+        let mut s = Search::default();
+        s.reindex((1, 80, 0), lines.iter().map(|l| l.to_string()).collect());
+        s
     }
 
-    /// 空关键词不命中任何消息（避免「/find 空参数」把全表当命中）。
     #[test]
-    fn empty_needle_finds_nothing() {
-        let mut q = VecDeque::new();
-        q.push_back(msg(1, MessageRole::User, "hello"));
-        assert!(scan(&q, "   ").is_empty());
-        assert!(scan(&q, "").is_empty());
+    fn query_narrows_hits_and_cursor_resets() {
+        let mut s = ready(&["alpha", "beta", "alphabet"]);
+        s.open();
+        s.push('a');
+        assert_eq!(s.hits, vec![0, 1, 2]);
+        s.push('l');
+        assert_eq!(s.hits, vec![0, 2]);
+        s.pop();
+        assert_eq!(s.hits.len(), 3);
     }
 
-    /// ASCII 大小写折叠：查询小写命中大写原文，偏移仍指向原文。
     #[test]
-    fn scan_folds_ascii_case() {
-        let mut q = VecDeque::new();
-        q.push_back(msg(7, MessageRole::Agent, "Build FAILED on arm64"));
-        let hits = scan(&q, "failed");
-        assert_eq!(1, hits.len());
-        assert_eq!(7, hits[0].id);
-        assert_eq!(1, hits[0].matches);
-        assert!(hits[0].snippet.contains("FAILED"), "{}", hits[0].snippet);
+    fn cursor_wraps_in_both_directions() {
+        let mut s = ready(&["x1", "x2"]);
+        s.open();
+        s.push('x');
+        assert_eq!(s.anchor(), Some(0));
+        s.next();
+        assert_eq!(s.anchor(), Some(1));
+        s.next();
+        assert_eq!(s.anchor(), Some(0));
+        s.prev();
+        assert_eq!(s.anchor(), Some(1));
     }
 
-    /// 同一消息多处命中记数，但只产出一条命中（游标按消息而非按出现推进）。
     #[test]
-    fn one_hit_per_message_counts_occurrences() {
-        let mut q = VecDeque::new();
-        q.push_back(msg(1, MessageRole::User, "retry retry RETRY"));
-        let hits = scan(&q, "retry");
-        assert_eq!(1, hits.len());
-        assert_eq!(3, hits[0].matches);
+    fn close_clears_query_and_open_state() {
+        let mut s = ready(&["命中"]);
+        s.open();
+        s.push('命');
+        assert_eq!(s.hits.len(), 1);
+        s.close();
+        assert!(!s.open);
+        assert!(s.query.is_empty() && s.hits.is_empty());
+        // 索引仍在：重新打开同宽同会话不重建，直接可搜。
+        assert!(!s.stale(1, 80, 0));
+        s.open();
+        s.push('命');
+        assert_eq!(s.hits, vec![0]);
     }
 
-    /// 命中顺序与消息表一致，不因命中位置或长度重排。
     #[test]
-    fn hits_keep_message_order() {
-        let mut q = VecDeque::new();
-        q.push_back(msg(1, MessageRole::User, "alpha"));
-        q.push_back(msg(2, MessageRole::Agent, "beta alpha"));
-        q.push_back(msg(3, MessageRole::System, "gamma"));
-        q.push_back(msg(4, MessageRole::ToolResult, "delta alpha"));
-        let ids: Vec<u64> = scan(&q, "alpha").iter().map(|h| h.id).collect();
-        assert_eq!(vec![1, 2, 4], ids);
+    fn stale_triggers_on_stream_growth_and_width_change() {
+        let s = ready(&["a"]);
+        assert!(!s.stale(1, 80, 0));
+        assert!(s.stale(2, 80, 0));
+        assert!(s.stale(1, 60, 0));
+        assert!(s.stale(1, 80, 3));
     }
 
-    /// 摘要压平换行、保留上下文，首尾溢出补省略号。
     #[test]
-    fn snippet_flattens_control_chars_and_marks_overflow() {
-        let text = format!("{}\nnext line has needle here\n{}", "x".repeat(40), "y".repeat(80));
-        let hits = {
-            let mut q = VecDeque::new();
-            q.push_back(msg(1, MessageRole::Agent, &text));
-            scan(&q, "needle")
-        };
-        let s = &hits[0].snippet;
-        assert!(s.contains("next line has needle here"), "{s}");
-        assert!(!s.contains('\n'), "摘要必须单行: {s:?}");
-        assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
-    }
-
-    /// CJK 关键词按精确子串命中（无大小写折叠，偏移按字符边界取上下文）。
-    #[test]
-    fn scan_matches_cjk_substring() {
-        let mut q = VecDeque::new();
-        q.push_back(msg(1, MessageRole::User, "记忆遗忘在重启后失效，需要复核"));
-        let hits = scan(&q, "重启后失效");
-        assert_eq!(1, hits.len());
-        assert!(hits[0].snippet.contains("重启后失效"), "{}", hits[0].snippet);
-    }
-
-    fn make_app() -> (App, crate::test_env::Home) {
-        let home = crate::test_env::Home::new("search");
-        let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-        (App::new("agents/main.agent.yaml", gw), home)
-    }
-
-    /// `/find` 打开首个命中，`n` 前进、`p` 后退，游标循环。
-    #[test]
-    fn cmd_find_opens_first_hit_and_cycles() {
-        let (mut app, _h) = make_app();
-        app.add_message(MessageRole::User, "部署失败一次".to_string());
-        app.add_message(MessageRole::Agent, "其余正常".to_string());
-        app.add_message(MessageRole::System, "再次部署失败".to_string());
-
-        app.cmd_find("部署失败");
-        assert_eq!(ActivePanel::Focus, app.active_panel);
-        assert_eq!(2, app.search_hits.len());
-        assert_eq!(0, app.search_at);
-        assert!(app.focus_msg.as_ref().is_some_and(|m| m.content.contains("部署失败一次")));
-
-        // 无参 `/find` 前进一处（同一关键词不重扫）
-        app.cmd_find("");
-        assert_eq!(1, app.search_at);
-        assert!(app.focus_msg.as_ref().is_some_and(|m| m.content.contains("再次部署失败")));
-
-        app.find_step(true);
-        assert_eq!(0, app.search_at, "游标应循环回首个命中");
-        app.find_step(false);
-        assert_eq!(1, app.search_at, "后退一步回到末个命中");
-    }
-
-    /// 未找到时不切面板、不残留上次命中（避免跳到旧结果）。
-    #[test]
-    fn cmd_find_without_match_keeps_chat() {
-        let (mut app, _h) = make_app();
-        app.add_message(MessageRole::User, "hello".to_string());
-        app.cmd_find("不存在的词");
-        assert_eq!(ActivePanel::Chat, app.active_panel);
-        assert!(app.search_hits.is_empty());
-        assert!(app.focus_msg.is_none());
+    fn empty_query_has_no_hits_and_next_is_noop() {
+        let mut s = ready(&["a"]);
+        s.open();
+        s.next();
+        assert!(s.hits.is_empty());
+        assert_eq!(s.anchor(), None);
     }
 }

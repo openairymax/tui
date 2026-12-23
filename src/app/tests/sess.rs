@@ -10,14 +10,13 @@
 use super::*;
 
 fn app() -> App {
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    App::new("agents/main.agent.yaml", gw)
+    App::new("agents/main.agent.yaml")
 }
 
 /// 以纯内存记忆后端构造（单测无 tokio 运行时，记忆不触网）。
 fn app_mem() -> App {
     let mut a = app();
-    a.memory = Box::new(crate::memory::GatewayMemory::volatile());
+    a.memory = Box::new(crate::memory::MirrorMemory::volatile());
     a
 }
 
@@ -38,8 +37,8 @@ fn sess_layout_roundtrip_has_no_messages() {
 
     let mut b = app();
     b.restore_tabs();
-    assert_eq!(b.tab_count(), 2, "布局应整体还原");
-    assert_eq!(b.tab_title(1), "部署排查", "标题属于布局");
+    assert_eq!(b.session_view().tab_count(), 2, "布局应整体还原");
+    assert_eq!(b.session_view().tab_title(1), "部署排查", "标题属于布局");
     assert!(
         b.session_tabs.iter().all(|t| t.messages.is_empty()),
         "sessions.json 不得再存消息正文"
@@ -62,7 +61,11 @@ fn sess_empty_tab_layout_persisted() {
     a.persist_tabs();
     let mut b = app();
     b.restore_tabs();
-    assert_eq!(b.tab_count(), 2, "空会话的布局也应保留（内容在 mem_d）");
+    assert_eq!(
+        b.session_view().tab_count(),
+        2,
+        "空会话的布局也应保留（内容在 mem_d）"
+    );
     assert!(b.messages.is_empty());
 }
 
@@ -70,7 +73,8 @@ fn sess_empty_tab_layout_persisted() {
 fn sess_history_restored_from_memory_by_conv() {
     let _home = crate::test_env::Home::new("sess-history");
     let mut a = app_mem();
-    let conv = a.ensure_conv();
+    a.persist_tabs();
+    let conv = a.session_tabs[0].conv.clone();
     seed(&mut a, &conv, &[("user", "第一轮"), ("assistant", "回应")]);
     a.persist_tabs();
 
@@ -83,6 +87,18 @@ fn sess_history_restored_from_memory_by_conv() {
     assert_eq!(b.messages[0].content, "第一轮");
     assert_eq!(b.messages[1].role, MessageRole::Agent);
     assert!(!b.poll_history_restore(), "历史还原只执行一次");
+}
+
+#[test]
+fn sess_conv_stable_across_turns() {
+    let _home = crate::test_env::Home::new("sess-conv-stable");
+    let mut a = app();
+    let first = a.current_conv();
+    assert!(first.starts_with("sess_"), "会话标识即请求 session_id");
+    assert_eq!(first, a.current_conv(), "同一会话多轮不换标识");
+    a.new_session_tab();
+    let other = a.current_conv();
+    assert_ne!(first, other, "新会话不复用标识");
 }
 
 #[test]
@@ -115,9 +131,9 @@ fn sess_close_removes_tab_and_switches() {
     a.add_message(MessageRole::User, "keep".to_string());
     a.new_session_tab();
     a.add_message(MessageRole::User, "gone".to_string());
-    assert_eq!(a.tab_count(), 2);
+    assert_eq!(a.session_view().tab_count(), 2);
     a.close_tab();
-    assert_eq!(a.tab_count(), 1, "关闭后只剩主会话");
+    assert_eq!(a.session_view().tab_count(), 1, "关闭后只剩主会话");
     assert_eq!(a.active_tab, None, "关闭末 tab 后回落到槽 0");
     assert!(
         a.messages.iter().any(|m| m.content == "keep"),
@@ -131,7 +147,7 @@ fn sess_close_main_clears_in_place() {
     let mut a = app();
     a.add_message(MessageRole::User, "x".to_string());
     a.close_tab();
-    assert_eq!(a.tab_count(), 1);
+    assert_eq!(a.session_view().tab_count(), 1);
     assert!(
         !a.messages
             .iter()
@@ -146,8 +162,8 @@ fn sess_rename_updates_title_and_persists() {
     let mut a = app();
     a.add_message(MessageRole::User, "hi".to_string());
     a.rename_tab("部署排查");
-    assert_eq!(a.tab_title(0), "部署排查");
+    assert_eq!(a.session_view().tab_title(0), "部署排查");
     let mut b = app();
     b.restore_tabs();
-    assert_eq!(b.tab_title(0), "部署排查", "重命名必须随落盘持久");
+    assert_eq!(b.session_view().tab_title(0), "部署排查", "重命名必须随落盘持久");
 }

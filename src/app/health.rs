@@ -9,27 +9,42 @@
 // 全部在 engine::health（L1 纯数据）。时刻一律由主循环注入，避免应用层
 // 自读时钟导致单测无法确定性重放。
 //
-// 数据真实性：探测只有两个真实来源——gateway GET /health 与
-// {ns}.health_check RPC（经 gateway FWD，代表端到端可达）。探测失败按原样
-// 入日志与错误聚合，不合成事件、不猜测成因。
-
-use std::time::Duration;
+// 数据真实性：探测只有两个真实来源——gateway ping 帧与 {ns}.health_check
+// 查询帧（经事件管道下发，代表端到端可达）。探测失败按原样入日志与错误
+// 聚合，不合成事件、不猜测成因。
 
 use crate::engine::health::{diag_report, BannerAct, Change, UNREACH};
 use crate::engine::sched::Lane;
-use crate::paths::airy_home_path;
 
 use super::*;
+
+/// 单依赖自报的熔断读数（§33.2 #5）：语义在 daemon 的 health_check 发布面，
+/// 本层只搬运数值，不做阈值判断。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Brk {
+    pub(crate) open: u16,
+    pub(crate) total: u16,
+    pub(crate) breaks: u64,
+}
 
 /// 单依赖探测结果。`err` 为原始错误串，只进日志，不上屏。
 pub(crate) struct Probe {
     pub(crate) name: String,
     pub(crate) ok: bool,
     pub(crate) err: String,
+    pub(crate) brk: Brk,
 }
 
-/// 单依赖探测超时：与 gateway health_check 的 2s 口径一致。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 健康探测在途阶段：网关存活确认 → 各域并发探测。
+pub(crate) enum HealthStage {
+    /// 网关存活确认中；`full` 决定随后探测范围
+    Ping { full: bool },
+    /// 各域 health_check 待应答 + 已到结果
+    Deps {
+        pending: Vec<(String, String)>,
+        probes: Vec<Probe>,
+    },
+}
 
 /// 健康面板翻页步长（行）。
 const HEALTH_PAGE: usize = 10;
@@ -55,84 +70,111 @@ impl App {
     /// gateway 自身不可达时短路：后续 daemon 探测必然全部失败，逐项上报只会
     /// 制造一屏「不可达」噪声，真实根因只有一个——网关。
     pub fn start_health(&mut self, full: bool) {
-        if self.health_rx.is_some() {
+        if self.health_q.is_some() {
             return;
         }
-        let gw = self.gateway.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            if let Err(e) = gw.health_check().await {
-                let _ = tx.send(vec![Probe {
-                    name: "gateway".to_string(),
-                    ok: false,
-                    err: e.to_string(),
-                }]);
-                return;
+        // 网关存活先确认（ping 帧）：不可达时短路，逐项上报只制造噪声。
+        match self.send_query("health.ping", "ping", &serde_json::json!({})) {
+            Ok(()) => self.health_q = Some(HealthStage::Ping { full }),
+            Err(e) => {
+                self.note_dep("gateway", false, self.clock_ms, Some(&e));
+                self.sync_banner(self.clock_ms);
             }
-            let names: Vec<&str> = if full {
-                OPS_DAEMON_NS.to_vec()
-            } else {
-                vec!["llm"]
-            };
-            // 并发探测：总耗时约一个超时周期，不随依赖数线性放大。
-            let mut tasks = Vec::with_capacity(names.len());
-            for ns in names {
-                let gw = gw.clone();
-                tasks.push(tokio::spawn(async move {
-                    let r = tokio::time::timeout(
-                        PROBE_TIMEOUT,
-                        gw.rpc_call(&format!("{ns}.health_check"), serde_json::json!({})),
-                    )
-                    .await;
-                    let (ok, err) = match r {
-                        Ok(Ok(_)) => (true, String::new()),
-                        Ok(Err(e)) => (false, e.to_string()),
-                        Err(_) => (false, format!("探测超时（{}s）", PROBE_TIMEOUT.as_secs())),
-                    };
-                    Probe {
-                        name: ns.to_string(),
-                        ok,
-                        err,
-                    }
-                }));
-            }
-            let mut out = Vec::with_capacity(tasks.len() + 1);
-            out.push(Probe {
-                name: "gateway".to_string(),
-                ok: true,
-                err: String::new(),
-            });
-            for t in tasks {
-                // JoinError 说明任务被取消：其结果未知，保持健康表原状，
-                // 不用「失败」冒充未知。
-                if let Ok(p) = t.await {
-                    out.push(p);
-                }
-            }
-            let _ = tx.send(out);
-        });
-        self.health_rx = Some(rx);
+        }
     }
 
-    /// 消费探测结果：逐项落健康表与错误聚合，最后统一同步一次横幅
+    /// 推进探测：网关确认 → 各域应答收齐后统一落表与同步一次横幅
     /// （批量探测只触发一次横幅裁决，避免同批内多次抖动计数）。
     pub fn poll_health(&mut self, now_ms: u64) {
-        let Some(mut rx) = self.health_rx.take() else {
+        match self.health_q.take() {
+            None => {}
+            Some(HealthStage::Ping { full }) => match self.take_query("health.ping") {
+                Some(Ok(_)) => self.start_health_deps(full),
+                Some(Err(e)) => {
+                    self.note_dep("gateway", false, now_ms, Some(&e));
+                    self.sync_banner(now_ms);
+                    self.mark_landed(Lane::Poll);
+                }
+                None if !self.pipe_alive() => {
+                    self.note_dep("gateway", false, now_ms, Some("事件管道不可用"));
+                    self.sync_banner(now_ms);
+                    self.mark_landed(Lane::Poll);
+                }
+                None => self.health_q = Some(HealthStage::Ping { full }),
+            },
+            Some(st @ HealthStage::Deps { .. }) => self.poll_health_deps(st, now_ms),
+        }
+    }
+
+    /// 各域并发探测：每域一条 `health.daemon.{i}`，应答由 poll_health 汇总。
+    fn start_health_deps(&mut self, full: bool) {
+        let names: Vec<&str> = if full {
+            OPS_DAEMON_NS.to_vec()
+        } else {
+            vec!["llm"]
+        };
+        let mut pending = Vec::with_capacity(names.len());
+        let mut probes = vec![Probe {
+            name: "gateway".to_string(),
+            ok: true,
+            err: String::new(),
+            brk: Brk::default(),
+        }];
+        for (i, ns) in names.iter().enumerate() {
+            let id = format!("health.daemon.{i}");
+            let method = format!("{ns}.health_check");
+            match self.send_query(&id, &method, &serde_json::json!({})) {
+                Ok(()) => pending.push((ns.to_string(), id)),
+                Err(e) => probes.push(Probe {
+                    name: ns.to_string(),
+                    ok: false,
+                    err: e,
+                    brk: Brk::default(),
+                }),
+            }
+        }
+        self.health_q = Some(HealthStage::Deps { pending, probes });
+    }
+
+    /// 收集各域应答：缺应答保留在途；管道退出则已到结果照常落表。
+    fn poll_health_deps(&mut self, st: HealthStage, now_ms: u64) {
+        let HealthStage::Deps {
+            mut pending,
+            mut probes,
+        } = st
+        else {
             return;
         };
-        match rx.try_recv() {
-            Ok(probes) => {
-                for p in probes {
-                    self.note_dep(&p.name, p.ok, now_ms, Some(&p.err));
-                }
-                self.sync_banner(now_ms);
-                self.mark_landed(Lane::Poll);
+        let mut i = 0;
+        while i < pending.len() {
+            if let Some(r) = self.take_query(&pending[i].1) {
+                let (ns, _) = pending.remove(i);
+                let (ok, err, brk) = match r {
+                    Ok(v) => (true, String::new(), brk_of(&v)),
+                    Err(e) => (false, e, Brk::default()),
+                };
+                probes.push(Probe { name: ns, ok, err, brk });
+            } else {
+                i += 1;
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.health_rx = Some(rx);
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
         }
+        if pending.is_empty() || !self.pipe_alive() {
+            // 管道退出时未应答的域保持健康表原状——不用「失败」冒充未知。
+            self.land_health(probes, now_ms);
+            return;
+        }
+        self.health_q = Some(HealthStage::Deps { pending, probes });
+    }
+
+    /// 探测结果落地：逐项落健康表与错误聚合。
+    fn land_health(&mut self, probes: Vec<Probe>, now_ms: u64) {
+        for p in probes {
+            self.note_dep(&p.name, p.ok, now_ms, Some(&p.err));
+            self.health
+                .observe_brk(&p.name, p.brk.open, p.brk.total, p.brk.breaks);
+        }
+        self.sync_banner(now_ms);
+        self.mark_landed(Lane::Poll);
     }
 
     /// 吸收一次真实探测：状态迁移与错误聚合的唯一落点。
@@ -178,7 +220,6 @@ impl App {
     pub fn open_health(&mut self) {
         self.active_panel = ActivePanel::Health;
         self.health_scroll = 0;
-        self.stop_hall_watch();
         self.start_health(true);
     }
 
@@ -189,7 +230,14 @@ impl App {
     pub(crate) fn fail_card(&mut self, e: &anyhow::Error) {
         let raw = e.to_string();
         self.add_log("ERROR", format!("LLM 调用失败：{raw}"));
-        let cause = self.err_agg.record(&raw, self.clock_ms);
+        // 事件帧 fault 携带机制层稳定 reason 时优先按其归类；无载荷（旧引擎 /
+        // 传输层错误）才回落到关键词路径，避免文案漂移导致误判（§6.13 #2）。
+        let wire = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<RunFault>())
+            .map(|f| f.reason.as_str())
+            .filter(|r| !r.is_empty());
+        let cause = self.err_agg.record_wire(wire, &raw, self.clock_ms);
         let count = self
             .err_agg
             .entries()
@@ -228,7 +276,7 @@ impl App {
             &wall_text(),
             self.clock_ms,
         );
-        let dir = airy_home_path(&["logs"]);
+        let dir = crate::paths::log_dir();
         let name = format!("diag-{}.txt", chrono::Local::now().format("%Y%m%d-%H%M%S"));
         let path = dir.join(name);
         let res = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text));
@@ -283,6 +331,29 @@ pub(crate) fn dep_cn(name: &str) -> &str {
         "maths" => "数学",
         other => other,
     }
+}
+
+fn brk_of(v: &serde_json::Value) -> Brk {
+    let mut brk = Brk::default();
+    if let Some(items) = v.get("breakers").and_then(|b| b.as_array()) {
+        for b in items {
+            brk.total = brk.total.saturating_add(1);
+            if b.get("state").and_then(|s| s.as_str()) != Some("closed") {
+                brk.open = brk.open.saturating_add(1);
+            }
+            let n = b
+                .get("breaks")
+                .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64)))
+                .unwrap_or(0);
+            brk.breaks = brk.breaks.saturating_add(n);
+        }
+    } else if let Some(n) = v
+        .get("circuit_breaks")
+        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f as u64)))
+    {
+        brk.breaks = n;
+    }
+    brk
 }
 
 fn wall_ms() -> u64 {

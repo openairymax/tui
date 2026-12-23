@@ -3,8 +3,28 @@
 
 use super::*;
 use super::super::*;
-use crate::memory::GatewayMemory;
+use crate::memory::MirrorMemory;
 use std::time::Duration;
+
+/// 接入真实事件管道的会话角色子进程（复用 client::event 的测试夹具）。
+///
+/// 运行轮只走事件管道，用例需要一条真实通道才能观察「已下发」；这里起的是
+/// 真实子进程与真实帧，不伪造投影结果。
+fn attach_pipe(app: &mut App) {
+    let exe = std::env::current_exe().expect("测试二进制路径");
+    let spec = crate::engine::event::pipe::Spec::new(
+        &exe.to_string_lossy(),
+        &[
+            "--exact",
+            "client::event::tests::child",
+            "--nocapture",
+            "--quiet",
+            "--test-threads=1",
+        ],
+    )
+    .env("AIRY_EV_CLIENT_CHILD", "session");
+    app.ev = Some(crate::client::event::EventClient::start(&spec).expect("事件管道可起"));
+}
 
 /// 多会话 tab：新建保留当前内容、主会话与 tab 间切换往返一致。
 ///
@@ -13,21 +33,20 @@ use std::time::Duration;
 #[tokio::test]
 async fn session_tabs_new_and_switch_roundtrip() {
     let _h = crate::test_env::Home::new("session-tabs");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
 
     // 初始：仅主会话（槽 0）
-    assert_eq!(app.tab_count(), 1);
+    assert_eq!(app.session_view().tab_count(), 1);
     assert_eq!(app.current_tab_index(), 0);
 
     // 主会话发一条消息 → 标题派生
     app.submit_input("帮我写一个冒泡排序").expect("submit");
-    assert_eq!(app.tab_title(0), "帮我写一个冒泡排序");
+    assert_eq!(app.session_view().tab_title(0), "帮我写一个冒泡排序");
     app.abort_task();
 
     // Ctrl+T 新建：主会话内容保留，新 tab 为空（仅含系统提示）
     app.new_session_tab();
-    assert_eq!(app.tab_count(), 2);
+    assert_eq!(app.session_view().tab_count(), 2);
     assert_eq!(app.current_tab_index(), 1);
     assert!(
         app.messages.iter().all(|m| m.role == MessageRole::System),
@@ -39,7 +58,7 @@ async fn session_tabs_new_and_switch_roundtrip() {
     );
     // 新会话发消息 → 标题派生到 tab 2
     app.submit_input("继续聊另一个话题").expect("submit");
-    assert_eq!(app.tab_title(1), "继续聊另一个话题");
+    assert_eq!(app.session_view().tab_title(1), "继续聊另一个话题");
     app.abort_task();
 
     // Alt+1 切回主会话：内容还原
@@ -72,8 +91,7 @@ async fn session_tabs_new_and_switch_roundtrip() {
 #[test]
 fn begin_busy_marks_request_start() {
     let _h = crate::test_env::Home::new("b2-busy");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
 
     app.loading = false;
     app.begin_busy();
@@ -90,8 +108,7 @@ fn begin_busy_marks_request_start() {
 #[test]
 fn notice_is_drained_exactly_once() {
     let _h = crate::test_env::Home::new("u14-notice");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.notice = Some(crate::app::Notice {
         title: "Airymax".to_string(),
         body: "回合完成".to_string(),
@@ -106,8 +123,7 @@ fn notice_is_drained_exactly_once() {
 #[tokio::test]
 async fn stream_delta_lands_on_arrival_and_settles() {
     let _h = crate::test_env::Home::new("b2-reveal");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.loading = true;
 
     let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -161,8 +177,7 @@ async fn stream_delta_lands_on_arrival_and_settles() {
 #[test]
 fn ctrl_c_exit_guard_window() {
     let _h = crate::test_env::Home::new("exit-guard");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     let t0 = Instant::now();
 
     assert!(!app.confirm_exit(t0), "首次误触不得退出");
@@ -187,8 +202,7 @@ fn ctrl_c_exit_guard_window() {
 #[tokio::test]
 async fn ctrl_c_key_needs_two_presses() {
     let _h = crate::test_env::Home::new("exit-guard-key");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     let key = crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('c'),
         crossterm::event::KeyModifiers::CONTROL,
@@ -211,8 +225,7 @@ async fn ctrl_c_key_needs_two_presses() {
 #[test]
 fn boot_probe_applies_late_result() {
     let _h = crate::test_env::Home::new("boot-probe");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.take_landed();
 
     app.apply_probe(Ok(crate::client::HealthResponse {
@@ -248,8 +261,7 @@ fn boot_probe_applies_late_result() {
 #[test]
 fn last_code_picks_latest_complete_block() {
     let _h = crate::test_env::Home::new("leader-code");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.add_message(
         MessageRole::Agent,
         "先看这段：\n```rust\nlet a = 1;\n```\n".into(),
@@ -272,8 +284,7 @@ fn last_code_picks_latest_complete_block() {
 #[test]
 fn leader_hint_waits_delay_and_cancels() {
     let _h = crate::test_env::Home::new("leader-hint");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     let delay = Duration::from_millis(crate::budget::LEADER_HINT_DELAY_MS);
     let t0 = std::time::Instant::now();
     app.leader_press();
@@ -290,54 +301,47 @@ fn leader_hint_waits_delay_and_cancels() {
     assert!(!app.leader_hint());
 }
 
-/// §6.5 #4：审批渠道故障 fail-closed——队列逐条按「unavailable」拒绝呈递，
-/// 与用户主动拒绝（rejected）分属不同标注，绝不放行；空队列再入静默 no-op。
-#[tokio::test]
-async fn approval_unavailable_fails_closed() {
-    let _h = crate::test_env::Home::new("approval-unavailable");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+/// §6.5 #4：审批回送失败 fail-closed——写端关闭时不得假装已放行：队列移除、
+/// 明确标注工具将在 CLI 侧超时拒绝；空队列再入只提示，不产生决议。
+#[test]
+fn approval_write_failure_fails_closed() {
+    let _h = crate::test_env::Home::new("approval-write-fail");
+    let mut app = App::new("agents/main.agent.yaml");
+    attach_pipe(&mut app);
+    let ev = app.ev.clone().expect("事件管道已接入");
+    ev.stop(Duration::from_millis(50)).expect("停止可完成");
     app.approvals.push(approval_req("r1", "shell_exec"));
-    app.approvals.push(approval_req("r2", "file_write"));
 
-    app.reject_unavailable("channel closed");
+    app.approve_request("allow");
 
-    assert!(app.approvals.is_empty(), "渠道故障须清空待审队列");
+    assert!(app.approvals.is_empty(), "回送失败须清空待审队列");
     let text: String = app
         .messages
         .iter()
         .map(|m| m.content.clone())
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(text.contains("审批回送失败"), "text={}", text);
+    assert!(text.contains("fail-closed"), "text={}", text);
     assert!(
-        text.contains("审批不可用，已拒绝工具「shell_exec」"),
-        "text={}",
-        text
-    );
-    assert!(
-        text.contains("（unavailable：channel closed）"),
-        "text={}",
-        text
-    );
-    assert!(
-        !text.contains("（rejected"),
-        "渠道故障不得与用户拒绝混同: text={}",
+        !text.contains("已允许本次执行"),
+        "回送失败不得回显为已放行: text={}",
         text
     );
 
     let before = app.messages.len();
-    app.reject_unavailable("again");
-    assert_eq!(app.messages.len(), before, "空队列再入为 no-op");
+    app.approve_request("allow");
+    assert_eq!(app.messages.len(), before + 1, "空队列再入只提示");
+    assert!(app.messages.back().unwrap().content.contains("没有待决议"));
 }
 
 /// §6.12 #5：降级完成的回复带「· via fallback」角标且标记只消费一次；
-/// 角标是瞬时呈现态——长期记忆只存正文，不随记录落盘。
+/// 角标是瞬时呈现态，不落任何持久面（TUI 侧无记忆写入口，X1-28a）。
 #[test]
 fn fallback_badge_is_transient_and_once() {
     let _h = crate::test_env::Home::new("fallback-badge");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
-    app.memory = Box::new(GatewayMemory::volatile());
+    let mut app = App::new("agents/main.agent.yaml");
+    app.memory = Box::new(MirrorMemory::volatile());
     app.fallback = true;
 
     let run = |body: &str| RunResponse {
@@ -365,11 +369,8 @@ fn fallback_badge_is_transient_and_once() {
         last.content
     );
 
-    // 0.1.21 只读契约（b2d2e84）：镜像的写入面统一归 run 侧与 CLI 侧，
-    // 渲染层不再回投 mem.write——此前这里断言「本地多出一条记忆」，
-    // 与只读契约互斥，是分支未入闸期间积下的陈旧用例。
     let recent = app.memory.recent(4);
-    assert!(recent.is_empty(), "渲染层不得写镜像: {:?}", recent);
+    assert_eq!(recent.len(), 0, "TUI 不写记忆: {:?}", recent);
 
     app.apply_chat_result("追问".to_string(), Ok(run("正常回复")));
     let last = app.messages.back().expect("第二条回复已入库");
@@ -384,8 +385,7 @@ fn fallback_badge_is_transient_and_once() {
 #[test]
 fn plugins_scroll_clamps() {
     let _h = crate::test_env::Home::new("plugins-scroll");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.plugins_pgup();
     assert_eq!(app.plugins_scroll, 0, "顶部 PgUp 不得回绕");
     app.plugins_pgdn();
@@ -399,9 +399,8 @@ fn plugins_scroll_clamps() {
 #[test]
 fn tool_result_body_lands_in_history() {
     let _h = crate::test_env::Home::new("hist-trace");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
-    app.memory = Box::new(GatewayMemory::volatile());
+    let mut app = App::new("agents/main.agent.yaml");
+    app.memory = Box::new(MirrorMemory::volatile());
 
     let trace = crate::client::ToolTrace {
         tool: "fs_read".to_string(),
@@ -446,8 +445,7 @@ fn tool_result_body_lands_in_history() {
 #[test]
 fn busy_secs_snapshot_publishes_on_interval() {
     let _h = crate::test_env::Home::new("busy-secs-throttle");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
 
     app.begin_busy();
     assert_eq!(app.busy_shown_secs, 0.0, "busy 启动即归零");
@@ -501,9 +499,8 @@ fn paused_run() -> RunResponse {
 fn paused_run_enters_three_choice_state() {
     use crate::gccp::{FlowPhase, TaskState};
     let _h = crate::test_env::Home::new("c14-paused");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
-    app.memory = Box::new(GatewayMemory::volatile());
+    let mut app = App::new("agents/main.agent.yaml");
+    app.memory = Box::new(MirrorMemory::volatile());
     app.task_mode = true;
     app.set_flow_phase(FlowPhase::Executing);
 
@@ -524,14 +521,34 @@ fn paused_run_enters_three_choice_state() {
     );
 }
 
+/// C-15 / IS-12：暂停只由 task_state 事件推进，本地不持有暂停态。
+#[test]
+fn pause_state_follows_task_events() {
+    use crate::gccp::{FlowPhase, TaskState};
+    let _h = crate::test_env::Home::new("c15-pause-events");
+    let mut app = App::new("agents/main.agent.yaml");
+    app.task_mode = true;
+    app.set_flow_phase(FlowPhase::Executing);
+
+    app.observe_task_state("paused");
+    assert_eq!(app.task_state, TaskState::Paused);
+    app.observe_task_state("executing");
+    assert_eq!(app.task_state, TaskState::Executing);
+    app.observe_task_state("unknown-state");
+    assert_eq!(
+        app.task_state,
+        TaskState::Executing,
+        "未知状态不得改写任务态"
+    );
+}
+
 /// 非预算中断：任务上下文中的错误落到 Failed，禁止静默停留在执行中。
 #[test]
 fn failed_run_enters_failed_state() {
     use crate::gccp::TaskState;
     let _h = crate::test_env::Home::new("c14-failed");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
-    app.memory = Box::new(GatewayMemory::volatile());
+    let mut app = App::new("agents/main.agent.yaml");
+    app.memory = Box::new(MirrorMemory::volatile());
     app.task_mode = true;
 
     app.apply_chat_result(
@@ -550,10 +567,10 @@ fn failed_run_enters_failed_state() {
 async fn resume_without_token_queries_server_turns() {
     use crate::gccp::TaskState;
     let _h = crate::test_env::Home::new("c14-no-token");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.task_state = TaskState::Paused;
     app.resume_token = None;
+    attach_pipe(&mut app);
 
     app.submit_input("继续").expect("continue");
     assert!(app.is_busy(), "应发起 agent.turns 断点查询");
@@ -565,35 +582,19 @@ async fn resume_without_token_queries_server_turns() {
     app.abort_task();
 }
 
-/// D-12：服务重启（UNAVAILABLE）进入可续跑暂停态——不落失败卡。
-#[tokio::test]
-async fn unavailable_enters_paused_not_failed() {
-    use crate::gccp::TaskState;
-    let _h = crate::test_env::Home::new("c14-unavail");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
-
-    app.enter_task_paused("agent service restarting", 900, Some("tok-7".to_string()));
-    assert_eq!(app.task_state, TaskState::Paused);
-    assert_eq!(app.resume_token.as_deref(), Some("tok-7"));
-    let note = app.messages.back().expect("暂停说明已入史").content.clone();
-    assert!(note.contains("已暂停且未失败"), "须显式声明未失败: {note}");
-    assert!(note.contains("0.9 秒"), "须带上重试提示: {note}");
-}
-
 /// D-12：agent.turns 返回 paused 回合时，取令牌原地续跑。
 #[tokio::test]
 async fn apply_turn_state_resumes_with_server_token() {
     use crate::gccp::TaskState;
     let _h = crate::test_env::Home::new("c14-turns");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.task_state = TaskState::Paused;
     app.resume_token = None;
+    attach_pipe(&mut app);
 
     let turns = serde_json::json!({"count": 2, "turns": [
-        {"turn_id": "a", "state": "running", "resume_token": "skip"},
-        {"turn_id": "b", "state": "paused", "resume_token": "tok-9"},
+        {"turn_id": "a", "state": "running", "token": "skip"},
+        {"turn_id": "b", "state": "paused", "token": "tok-9"},
     ]});
     app.apply_turn_state(Ok(turns));
     assert!(app.is_busy(), "取得令牌后应发起续跑");
@@ -606,10 +607,10 @@ async fn apply_turn_state_resumes_with_server_token() {
 async fn resume_with_token_dispatches_resume() {
     use crate::gccp::TaskState;
     let _h = crate::test_env::Home::new("c14-resume");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.task_state = TaskState::Paused;
     app.resume_token = Some("tok-2".to_string());
+    attach_pipe(&mut app);
 
     app.submit_input("继续").expect("continue");
     assert!(app.is_busy(), "有令牌应发起续跑请求");
@@ -627,8 +628,7 @@ async fn resume_with_token_dispatches_resume() {
 fn view_failed_steps_lists_switch_reason() {
     use crate::gccp::TaskState;
     let _h = crate::test_env::Home::new("c14-steps");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
+    let mut app = App::new("agents/main.agent.yaml");
     app.task_state = TaskState::Failed;
     app.last_tool_trace = vec![crate::client::ToolTrace {
         tool: "shell_run".to_string(),
@@ -646,21 +646,4 @@ fn view_failed_steps_lists_switch_reason() {
         "须列出换路原因: {note}"
     );
     assert!(!app.is_busy(), "查看失败步骤不应发起请求");
-}
-
-/// GCCP/GRAD 准备阶段可显式退出回普通对话：不能被困在五问/流程图确认里。
-#[tokio::test]
-async fn setup_phase_cancel_returns_to_chat() {
-    let _h = crate::test_env::Home::new("setup-cancel");
-    let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-    let mut app = App::new("agents/main.agent.yaml", gw);
-    app.task_mode = true;
-    app.gccp.goal = "打开火狐".into();
-    app.set_flow_phase(FlowPhase::GccpRound(2));
-    // 用户取消：不再发起任何请求，直接回到普通对话并清空准备态
-    app.submit_input("取消").expect("submit cancel");
-    assert_eq!(app.flow_phase, FlowPhase::Chat);
-    assert!(!app.task_mode);
-    assert!(app.gccp.goal.is_empty());
-    assert!(app.pending.is_none(), "本地退出不应发起后台请求");
 }

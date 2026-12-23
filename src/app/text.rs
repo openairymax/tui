@@ -46,7 +46,7 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  F3          - 显示运行时日志".to_string(),
         "  F4          - 显示记忆统计".to_string(),
         "  F5          - 显示插件列表".to_string(),
-        "  F6          - 任务看板（hall 事件任务 + 在线 agent，实时刷新）".to_string(),
+        "  F6          - 任务看板（work_hall 执行实例 + 在线 agent，实时刷新）".to_string(),
         "  F7          - 事件流（全局 gseq 因果序回放）".to_string(),
         "  F8          - 切换到 CLI（airy_cli；CLI 中 /tui 切回）".to_string(),
         "  F9          - 后端日志（daemon 尾部 + 等待事件高亮）".to_string(),
@@ -57,11 +57,13 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  Alt+F       - 焦点视图（全屏只读查看最近一条回复，Esc 返回）".to_string(),
         "  Alt+S       - 自托管专页（/selfhost 等价：模型/后端/显存/并发/队列/失败率）"
             .to_string(),
-        "  Alt+O       - 展开/折叠长系统消息".to_string(),
-        "  Ctrl+M      - 鼠标滚轮捕获开关（默认开：滚轮滚动对话；关：保终端文本选择，".to_string(),
-        "                Shift 翻页 / Ctrl 单行）".to_string(),
-        "  鼠标左键    - 点会话 tab 切换；点/拖最右列滚动条定位；点对话里的链接用系统浏览器打开"
+        "  Alt+O       - 展开/折叠长系统消息与工具卡（点击单张卡只翻该卡）".to_string(),
+        "  Alt+L       - 打开正文可见区第一个链接（点击链接的键盘等价物）".to_string(),
+        "  Ctrl+M      - 鼠标捕获开关（默认开：点击/拖选/滚轮可用；关：回归终端文本选择）"
             .to_string(),
+        "                鼠标滚轮 Shift 翻页 / Ctrl 单行".to_string(),
+        "  Alt+K       - 键位模式切换（vi/emacs；vi 下 Tab 聚焦正文后 j/k/g/G 导航，".to_string(),
+        "                Ctrl+D/U 半页；AIRY_TUI_KEYMAP 可设启动默认）".to_string(),
         "  Enter       - 发送消息".to_string(),
         "  Alt+Enter   - 换行（多行输入）".to_string(),
         "  Ctrl+C      - 退出 TUI".to_string(),
@@ -73,22 +75,19 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  Home/End    - 输入框光标到行首/行尾（readline 惯例）".to_string(),
         "  Alt+Home/End - 视口滚动到顶/底（End 在空输入时回底部）".to_string(),
         "  Ctrl+X      - 中止当前请求（任务执行/对话等待）".to_string(),
-        "  Ctrl+Z      - 暂停/恢复等待（请求继续在后台执行）".to_string(),
         "  Ctrl+T      - 新建会话 tab（多会话；任务执行中不可用）".to_string(),
         "  Alt+1..9    - 切换会话（Alt+1 = 主会话，Alt+N = 第 N 个 tab）".to_string(),
         "  /sessions   - 会话列表（序号/标题/消息数；落盘 sessions.json 重启即恢复）".to_string(),
         "  /new        - 新建会话（Ctrl+T 等价）".to_string(),
         "  /close      - 关闭当前会话（主会话则清空）".to_string(),
         "  /rename     - 重命名当前会话：/rename <标题>".to_string(),
-        "  /export     - 导出当前会话转写：/export [路径]（缺省落 $AIRY_HOME/exports）"
-            .to_string(),
-        "  /find       - 会话全文检索：/find <关键词>；无参或 n/p 跳到下一处/上一处"
-            .to_string(),
         "  /hiairy     - 重新打开首次启动向导".to_string(),
         "  /model      - 查看当前模型；/model <模型名> 切换并持久化".to_string(),
         "  /set-key    - 写入模型 API Key：/set-key <KEY> <VALUE>（写回 secrets.env，chmod 600）"
             .to_string(),
         "  /status     - 运行时状态总览（连接/版本/模型/用量/记忆/技能）".to_string(),
+        "  /theme      - 查看主题；/theme <dark|light|contrast> 即时切换（仅本进程）"
+            .to_string(),
         "  /skills     - 列出共享技能库（任务成功自动沉淀，与 CLI 同源）".to_string(),
         "  /memory     - 记忆统计面板（F4 等价）".to_string(),
         "  /clear      - 清空对话区".to_string(),
@@ -109,6 +108,9 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  /tools      - 可用工具（tool.list_tools）".to_string(),
         "  /models     - LLM 模型（llm.list_models）".to_string(),
         "  /mem        - 记忆统计；/mem <query> 语义检索".to_string(),
+        "  /export     - 导出当前会话为线性纯文本（日志目录 session-<时间>.txt，"
+            .to_string(),
+        "                便于读屏与管道消费；区别于 /diag export 的诊断快照）".to_string(),
         "  /rpc        - 通用调用：/rpc <ns>.<method> [json]（如 /rpc tool.list_tools）"
             .to_string(),
         String::new(),
@@ -117,7 +119,7 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  GCCP（任务事实确认）：大任务集启动时共 5 问，逐一询问，".to_string(),
         "    每问之间 LLM 基于已答事实思考后再提下一问。".to_string(),
         "  GRAD（任务流程图确认）：五问齐备后生成流程图与结构化依赖图（DAG），".to_string(),
-        "    确认后开始执行；执行中可 Ctrl+X 中止、Ctrl+Z 暂停。".to_string(),
+        "    确认后开始执行；执行中可 Ctrl+X 中止。".to_string(),
         "  任务完成由服务端按完成判据复核，通过后状态栏显示「已完成」；".to_string(),
         "    判据无法取证时显示「未验证」，需补充判据或人工裁决。".to_string(),
         "  轮次预算用尽或执行失败时进入暂停/失败态，输入「继续」断点续跑、".to_string(),
@@ -136,7 +138,7 @@ pub(super) fn build_help_text() -> Vec<String> {
         String::new(),
         "状态栏:".to_string(),
         "  顶部系统状态条：连接状态与时间、模型、Token/成本、阶段徽章、".to_string(),
-        "  任务控制（暂停/中止）——技能数/回合数不在此栏，F4 记忆/F5 技能查看。".to_string(),
+        "  任务控制（阶段徽章 / 暂停 / 中止）——技能数/回合数不在此栏，F4 记忆/F5 技能查看。".to_string(),
     ]
 }
 

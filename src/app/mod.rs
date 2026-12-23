@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::budget::{BACKEND_REFRESH_MS, MAX_TOOL_TEXT_BYTES, MEM_HITS_MAX, MEM_HIT_CLIP_CHARS};
 use crate::client::{
-    GatewayClient, GccpQuestion, HallBoard, HallBoardEntry, HallEvent, PendingApproval,
-    RunResponse, ToolTrace,
+    GccpQuestion, HallBoard, HallBoardEntry, HallEvent, HallTask, PendingApproval, RunResponse,
+    ToolTrace,
 };
 use crate::engine::health::{Banner, ErrAgg, HealthTable, Stamp, Timeline};
 use crate::engine::leader::Leader;
@@ -27,6 +27,8 @@ use crate::wizard;
 // 应用状态按职责域分文件实现（0.1.9 W8c）：同一个 `impl App` 分散在子模块，
 // 子模块以 `use super::*` 继承本模块的类型、常量与私有项，外部路径仍为 crate::app。
 mod backendlog;
+mod build;
+mod chat;
 mod command;
 mod config;
 mod context;
@@ -35,34 +37,54 @@ mod daemonlog;
 mod dispatch;
 mod evolution;
 mod export;
+mod focus;
 mod gccp_flow;
 mod health;
 mod input;
+mod lane;
 mod mode;
 mod model;
-mod mouse;
+mod page;
 mod panel;
 mod pipeline;
 mod plugins;
 mod poll;
+mod query;
 mod search;
 mod selfhost;
 mod session;
 mod session_store;
-mod stop;
 mod task;
 mod task_store;
 mod text;
 pub(crate) mod toolcat;
 
-use config::*;
 pub(crate) use config::cfg_actions;
+use config::*;
 pub(crate) use daemonlog::log_dir;
 pub(crate) use health::dep_cn;
 pub use mode::{sanitize_reply, ModeMarker, StreamSanitizer};
 pub use model::*;
 use pipeline::*;
+pub use search::Search;
 use text::*;
+
+/// 运行轮失败载荷：保留机制层 `reason`（事件帧 `fault.reason`），让人话错误
+/// 卡片按稳定码归类，而非按文案关键词猜测（§6.13 #2）。`Display` 只吐人话
+/// 正文，保证既有 `e.to_string()` 的日志与任务失败提示不被机器码污染。
+#[derive(Debug)]
+pub(crate) struct RunFault {
+    pub(crate) reason: String,
+    pub(crate) text: String,
+}
+
+impl std::fmt::Display for RunFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for RunFault {}
 
 /// Maximum number of chat messages to keep in memory.
 ///
@@ -70,10 +92,6 @@ use text::*;
 /// 上限从 500 提升至 2000（长会话保留更多历史，帧成本仍只与视口高度相关）。
 /// 0.1.19 L7：界值收敛到 budget.rs 单一来源，此处仅保留调用路径。
 pub(crate) use crate::budget::MAX_CHAT_MESSAGES;
-
-/// C-15 run_id 时间线恢复的在途回放：成功时为 run_id 与 hall.replay 事件。
-type TimelineRestoreRx =
-    Option<tokio::sync::oneshot::Receiver<Result<(String, Vec<HallEvent>)>>>;
 
 /// Application state.
 pub struct App {
@@ -105,20 +123,44 @@ pub struct App {
     follow_new: usize,
     /// 浮标显示的节流快照值：避免每帧抖动，同时保证浮标文案稳定可读。
     follow_shown: usize,
+    /// 下次观测冻结一次（X8-03a）：顶部前插更早记录会让总行数增长，若仍按
+    /// 「底部新增」累加距底偏移，视口会跳回旧内容。前插后置位，下一次
+    /// 观测只更新基线、不动偏移（一次即够，后续新增仍按原语义跟随）。
+    follow_freeze_once: bool,
     /// 上次观测时刻（毫秒），与 follow_shown 同源节流。
     follow_at_ms: u64,
     /// 上次观测的对话总行数。
     last_total: usize,
     /// 上次观测的对话正文宽度：宽度变化即重排，净差值不可信。
     last_width: u16,
-    /// 鼠标滚轮捕获开关（0.1.18 B11/W14，W3）：默认开（滚轮即滚动对话，
-    /// Shift 加速 / Ctrl 细粒度）；Ctrl+M 会话级切换，关闭后保留终端原生
-    /// 文本选择（V11.1）。
+    /// 鼠标滚轮捕获开关（0.1.21 X5）：默认开（鼠标为一等公民：点击、
+    /// 拖选、滚轮可用）；Ctrl+M 会话级切换，关闭即回归终端原生文本
+    /// 选择；终端序列与 alt-screen 同生命周期（V11.1）。
     pub mouse_capture: bool,
-    /// 帧内命中表（0.1.21 IS-16）：渲染每帧在起点清空并登记可交互区域
-    /// （会话 tab、滚动轨道），鼠标事件只查表，不反推布局。渲染未跑过时
-    /// 表为空，此时点击一律无动作。
-    pub(crate) hits: crate::engine::hit::HitMap,
+    /// 键位模式（0.1.21 X5-03）：vi/emacs 只映射视口导航，编辑键不随模式
+    /// 变化；启动期由 AIRY_TUI_KEYMAP 裁定，运行期 Alt+K 切换。
+    pub(crate) keymap: crate::engine::keymap::Mode,
+    /// 焦点环（0.1.21 X5-01/02）：Tab/Shift-Tab 遍历，逐面板记忆回位。
+    pub(crate) focus_ring: crate::engine::focus::Focus,
+    /// 外壳几何快照（0.1.21 X5-07）：渲染每帧回写，命中测试只读同一份事实。
+    pub(crate) shell: crate::engine::hit::Shell,
+    /// 拖选状态（0.1.21 X5-10a）：端点坐标相对正文区，不随终端绝对位置漂移。
+    pub(crate) select: crate::engine::select::Select,
+    /// 可见正文纯文本快照（X5-10b）：渲染每帧回写，与落格几何同源，
+    /// 选区切片只认这一份事实（含折行后的真实行）。
+    pub(crate) sel_lines: Vec<String>,
+    /// 正文区几何（X5-10b）：鼠标坐标换算与选区高亮的基准。
+    pub(crate) sel_area: Option<crate::engine::hit::Area>,
+    /// 工具卡逐条展开态（X5-11a）：Alt+O 仍是全局开关，点击只翻目标卡；
+    /// 以稳定消息 id 记账，消息队列挤位后自然失效。
+    pub(crate) expanded_cards: std::collections::HashSet<u64>,
+    /// 正文每帧的工具卡落格（相对正文区行号，右开）：点击按上一帧几何反查。
+    pub(crate) card_rows: Vec<(u16, u16, u64)>,
+    /// 正文每帧的链接落格（X5-11b）：行号 + 显示列区间，点击开链接。
+    pub(crate) link_rows: Vec<(u16, crate::engine::url::Span)>,
+    /// 看板表格落格（X3-04c）：鼠标点击按上一帧几何折算行号，与键盘导航
+    /// 共用组件动作，避免渲染与命中共用两套行序。
+    pub(crate) board_rows: Option<crate::engine::hit::Area>,
     /// 焦点视图消息快照（0.1.18 B11/W14）：Alt+F 打开时取最近一条回复
     /// 克隆，渲染与滚动均基于快照，不受后续消息影响；Esc 退出即弃。
     pub focus_msg: Option<ChatMessage>,
@@ -126,15 +168,16 @@ pub struct App {
     pub focus_scroll: usize,
     /// 焦点视图可滚总量（总行数 - 视口高度，渲染每帧回写，钳位用）。
     pub focus_scroll_max: usize,
-    /// 焦点视图一次性定位锚点（IS-17）：由命中跳转置位，渲染时滚到首个
-    /// 含该词的行并即刻消费——后续手动滚动不被重新拉回。
-    pub focus_anchor: Option<String>,
-    /// 检索关键词（IS-17）：空 = 从未检索。
-    pub(crate) search_needle: String,
-    /// 当前命中表（定位 + 摘要，不复制正文）。
-    pub(crate) search_hits: Vec<search::Hit>,
-    /// 命中游标（0 起，循环）。
-    pub(crate) search_at: usize,
+    /// 全量会话视图（X8-04a，Ctrl+O）：全屏只读回放整个会话。打开期间
+    /// 输入面整段让行，滚动与对话区互不影响（各自持有偏移与可滚总量）。
+    pub transcript_open: bool,
+    /// 全量会话视图滚动偏移（距底部向上滚的行数，0 = 最新）。
+    pub transcript_scroll: u16,
+    /// 全量会话视图可滚总量（渲染每帧回写，钳位用）。
+    pub transcript_scroll_max: u16,
+    /// 全文会话检索（X8-04b，`/` 打开）：查询、命中行表与当前命中游标；
+    /// 索引随「会话版本 + 渲染宽度」失效，跳转按行号换算距底偏移。
+    pub search: Search,
     /// 渲染降级标志（0.1.18 §5A.3 W10）：合成层连续故障（渲染回调 panic /
     /// 后端写失败）时为真，状态条显示降级横幅；成功一帧即自愈转假。由主循环
     /// 每轮从合成层回写——本字段只作呈现，不参与任何判定。
@@ -143,8 +186,6 @@ pub struct App {
     /// 滚动基于稳定的折叠视图，不再"一滚就展开导致视口跳变"。
     /// 0.1.18 B4：Alt+E 改用于打开思考链独立视图，本开关改由 Alt+O 切换。
     pub browse_expanded: bool,
-    /// Gateway client
-    pub gateway: GatewayClient,
     /// Connected status
     pub connected: bool,
     /// 连接三态（0.1.19 §6.6 #2）：在线 / 重连中·n / 已补账·k。
@@ -173,19 +214,22 @@ pub struct App {
     pub(crate) banner: Banner,
     /// 错误聚合（§6.13 #2/#4）：同一错误码累计 ×N，条目有界。
     pub(crate) err_agg: ErrAgg,
+    /// 运行时间线（X6-02a）：事件投影里任务/步骤/工具三表的依赖序快照，
+    /// 每拍由事件管道刷新；渲染只读这一份，不另建状态。
+    pub(crate) run_tl: Vec<crate::engine::project::timeline::Entry>,
     /// 时间线（§6.13 #1）：墙钟/单调钟配对，回拨按单调序修正。
     pub(crate) timeline: Timeline,
     /// 最近一次时钟注入的处理结果（诊断导出读取）。
     pub(crate) stamp: Stamp,
-    /// 健康探测在途结果（主循环节拍触发，poll_health 消费）。
-    health_rx: Option<tokio::sync::oneshot::Receiver<Vec<health::Probe>>>,
+    /// 健康探测在途状态（主循环节拍触发，poll_health 推进）。
+    health_q: Option<health::HealthStage>,
     /// 健康面板滚动偏移（正文首行下标，0 = 顶部）。
     pub health_scroll: usize,
     /// 演化指标快照（0.1.20 W8）：think_d 上报至 monit observe 表，经
     /// gateway 只读转发；None = 尚未取得首轮结果。
     pub(crate) evo: Option<crate::engine::evolution::Snapshot>,
-    /// 演化指标拉取在途结果（主循环节拍触发，poll_evo 消费）。
-    evo_rx: Option<tokio::sync::oneshot::Receiver<crate::engine::evolution::Snapshot>>,
+    /// 演化指标查询在途（主循环节拍触发，poll_evo 摘取；query 帧）。
+    evo_q: bool,
     /// 演化面板滚动偏移（正文首行下标，0 = 顶部）。
     pub evo_scroll: usize,
     /// 演化指标最近一次落地时刻（主循环注入的单调 ms）。
@@ -193,8 +237,8 @@ pub struct App {
     /// 自托管快照（0.1.21 D-1）：llm.get_stats 的端点/请求/错误面 +
     /// 本机显存；None = 尚未取得首轮结果。不可用时 live=false 且清空旧值。
     pub(crate) selfhost: Option<crate::engine::selfhost::Snapshot>,
-    /// 自托管拉取在途结果（open_selfhost / poll_selfhost 续拉）。
-    selfhost_rx: Option<tokio::sync::oneshot::Receiver<crate::engine::selfhost::Snapshot>>,
+    /// 自托管查询在途（open_selfhost / poll_selfhost 续拉；query 帧）。
+    sh_q: bool,
     /// 自托管面板滚动偏移（正文首行下标，0 = 顶部）。
     pub selfhost_scroll: usize,
     /// 自托管快照最近一次落地时刻（主循环注入的单调 ms）。
@@ -212,8 +256,23 @@ pub struct App {
     backend_rx: Option<tokio::sync::oneshot::Receiver<Vec<LogEntry>>>,
     /// 后端日志最近一次落地时刻（主循环注入的单调 ms，BACKEND_REFRESH_MS 节拍用）。
     pub backend_at_ms: u64,
-    /// /mem 检索在途结果（cmd_mem_search 发起，poll_mem 消费；0.1.20 批次五）。
-    mem_rx: Option<tokio::sync::oneshot::Receiver<command::MemOutcome>>,
+    /// /mem 检索在途状态（cmd_mem_search 发起，poll_mem 推进；0.1.20 批次五）。
+    mem_q: Option<command::MemStage>,
+    /// 记忆/技能镜像水合在途（一条 mem.recent 同时喂两个镜像）。
+    mem_hydrate_q: bool,
+    /// P1-3：本轮水合待发的 (会话标识, before) 队列（空串 = 全局窗口，
+    /// 排在末位）。X8-01~03：每项只取一页，before = -1 表示首页。
+    mem_hydrate_queue: Vec<(String, i64)>,
+    /// P1-3：在途水合请求对应的会话（空串 = 全局窗口）。
+    mem_hydrate_cur: String,
+    /// X8-01~03：在途请求的游标（-1 = 首页，≥0 = 更早一页）。
+    mem_hydrate_before: i64,
+    /// X8-01~03：分会话分页台账（游标/区间/缺口/页数上限）。
+    mem_pages: page::PageBook,
+    /// §33.2 #4：本轮水合查询的下发时刻（成功下发才记，落地时算耗时）。
+    mem_hydrate_at: Option<std::time::Instant>,
+    /// 工具目录查询在途（query 帧 id=toolcat.list，管道就绪后一次）。
+    toolcat_q: bool,
     /// 主循环注入的单调时刻（毫秒）——应用层不自行读时钟。
     pub clock_ms: u64,
     /// 本轮对话发起时 LLM 后端是否不可达（§6.12 #5）：落定时据此标注
@@ -260,7 +319,7 @@ pub struct App {
     pub status_message: String,
     /// LLM 判定的当前模式：true = 任务集（多步任务编排），false = 普通对话
     pub task_mode: bool,
-    /// 对话记忆后端（跨会话"记得住"）
+    /// 对话记忆后端（只读镜像；写入归运行侧机制，X1-28a）
     pub memory: Box<dyn ConversationMemory>,
     /// 内置拼音输入法引擎（纯 Rust；词典缺失/校验失败时为 None → IME 禁用）
     pub ime_engine: Option<ImeEngine>,
@@ -286,7 +345,15 @@ pub struct App {
     pub wizard: wizard::WizardState,
     /// 进行中的后台 LLM 请求（主循环每 100ms 轮询 + 渲染，驱动 thinking 动效）
     pending: Option<PendingTurn>,
-    /// 任务集执行控制状态（人工暂停/中止，默认运行中）
+    /// 事件管道（X1-26c）：会话级唯一事件源，运行轮经它下发；None = 未挂接。
+    ev: Option<crate::client::event::EventClient>,
+    /// 事件管道在途轮（增量游标；终态并入 pending 落定通道）。
+    lane: Option<lane::LaneTurn>,
+    /// 在途轮的结果回传端（与 pending.rx 配对）。
+    lane_tx: Option<tokio::sync::oneshot::Sender<PendingOutcome>>,
+    /// 事件管道挂接失败原因（诊断用；None = 已挂接或从未尝试）。
+    pub lane_err: Option<String>,
+    /// 任务集执行控制状态（人工中止，默认运行中；暂停只由 task_state 驱动）
     pub task_control: TaskControl,
     /// 任务集生命周期状态（C-14-07）：由协议终态驱动，阻断态必须三选。
     pub task_state: TaskState,
@@ -316,12 +383,8 @@ pub struct App {
     pub slot_models: [String; 3],
     /// C-19：槽位降级标记（有槽位空值/悬空）。仅展示，不改写配置。
     pub slots_degraded: bool,
-    /// 槽位快照在途请求（与连接探测并发，静默落地）
-    slots_rx: Option<tokio::sync::oneshot::Receiver<Result<serde_json::Value>>>,
-    /// 启动恢复探测在途请求（D-13：查询服务端未完成回合，静默落地）
-    restore_rx: Option<tokio::sync::oneshot::Receiver<Result<serde_json::Value>>>,
-    /// C-15：凭 run_id 恢复时间线的在途回放（run_id + hall.replay 事件）
-    restore_timeline_rx: TimelineRestoreRx,
+    /// 槽位快照在途查询（与连接探测并发，静默落地）
+    slots_q: bool,
     /// 思考阶段开始时刻（首个 reasoning 增量到达时记录；chat 流式状态行
     /// 显示耗时，2026-08-19 与 C 版 CLI 的 "N 字 · T.Ts" 进度对齐）。
     pub stream_reasoning_start: Option<Instant>,
@@ -340,14 +403,12 @@ pub struct App {
     /// 中间态亦零上屏（V3.1），剥出文本暂存 protocol_buf，落定时入
     /// F3 诊断通道（V3.2）。
     stream_sanitizer: StreamSanitizer,
-    /// 待人工决议的工具审批请求（tool.pending 轮询；Claude Code 风格 permission prompt）
+    /// 待人工决议的工具审批请求（事件投影同步；Claude Code 风格 permission prompt）
     pub approvals: Vec<PendingApproval>,
     /// 项目上下文文件内容（AGENTS.md / CLAUDE.md，注入 build_context_prompt）
     pub project_context: String,
-    /// 审批轮询在途请求（spawn 后异步返回，下次 poll 消费结果）
-    approval_poll_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<PendingApproval>, String>>>,
-    /// 启动期连接探测在途结果（§6.1 #1：与首帧并发，晚到热修正连接态）
-    boot_rx: Option<tokio::sync::oneshot::Receiver<Result<crate::client::HealthResponse>>>,
+    /// 启动期连接探测在途标记（§6.1 #1：与首帧并发，晚到热修正连接态）
+    boot_q: bool,
     /// 2026-08-17：F8 请求切换到 CLI（airy_cli）——主循环收到标志后
     /// 恢复终端并以 exec 语义替换当前进程（见 main.rs run_tui）。
     pub switch_to_cli: bool,
@@ -358,15 +419,13 @@ pub struct App {
     /// 事件去重键 LRU（§6.10 #5）：file_id 有界缓存，挡 RPC 全量重放，
     /// 容量 MAX_DEDUPE_KEYS，长会话不随事件总量爬坡。
     hall_seen: VecDeque<String>,
-    /// hall 面板显式刷新请求（面板切换 / SSE 推送触发）。置位后由主循环取走并
+    /// hall 面板显式刷新请求（面板切换触发）。置位后由主循环取走并
     /// 把 Hall 节拍提前到下一帧——拉取的**时刻判定仍归 L4 调度器**，此处只记
     /// 「有刷新需求」，不另存一份时钟（0.1.18 §5A.3 W4 节拍权威）。
     hall_force: bool,
-    /// hall 面板在途请求（spawn 后异步返回，下次 poll_hall 消费结果）
-    hall_poll_rx: Option<tokio::sync::oneshot::Receiver<HallPollOutcome>>,
-    /// hall.watch SSE 推送流接收端（2026-08-21：事件流驱动，替代纯轮询；
-    /// Board/Events 面板激活时订阅，离开时 drop 以结束 watch 任务）
-    hall_watch_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    /// hall 面板在途查询（true = 看板，false = 事件流）。查询经事件管道
+    /// 下发，应答按 id 暂存，下次 poll_hall 摘取；同一时刻只允许一条在途。
+    hall_q: Option<bool>,
     /// hall 面板最近一次拉取失败信息（None = 尚无失败或上次已成功；
     /// board.rs 据此区分"正在加载"与"拉取失败/离线"两种空态）
     pub hall_error: Option<String>,
@@ -374,18 +433,21 @@ pub struct App {
     pub session_tabs: Vec<SessionTab>,
     /// 当前显示的 tab 索引（None = 主会话；Some(n) = session_tabs[n]）
     pub active_tab: Option<usize>,
-    /// /chain 在途请求（task_id 为空 = 任务列表）
-    chain_pending: Option<tokio::sync::oneshot::Receiver<ChainOutcome>>,
+    /// /chain 在途查询（true = 任务列表，false = 单任务决策链）
+    chain_pending: Option<bool>,
     /// /chain 请求的任务 id（" " 空串 = 任务列表，非空 = 该任务决策链）
     chain_task: String,
-    /// 运维命令（/daemons /agents /tools /models /mem /rpc）在途请求
-    ops_pending: Option<tokio::sync::oneshot::Receiver<OpsOutcome>>,
+    /// 运维命令在途状态（/daemons 聚合或通用单方法；cmd_* 发起，poll_ops 推进）。
+    ops_q: Option<command::OpsStage>,
     /// 运维命令的展示标签（方法名，错误渲染用）
     ops_label: String,
     /// 2026-08-17：F6 看板选中行索引（↑↓ 移动，Enter 查看决策链）
     pub board_cursor: usize,
     /// 2026-08-17：F6 看板状态过滤（空 = 全部；running/completed/failed/...）
     pub board_filter: String,
+    /// F6 看板多选集合：以 task_id 为键记录已标记的执行实例（Space 切换、
+    /// Ctrl+A 全选）。由 tree 组件折算动作，App 只持久化结果（X3-14 接线）。
+    pub board_selected: std::collections::HashSet<usize>,
     /// 2026-08-17：F7 事件流选中行索引（↑↓ 移动，Enter 展开完整内容）
     pub events_cursor: usize,
     /// 2026-08-17：F7 事件流类别过滤（空 = 全部；blueprint/command/progress/...）
@@ -413,187 +475,14 @@ pub struct App {
     replay_at_ms: u64,
     /// 历史还原已执行（D-14）：mem_d 水合就绪后一次性按 conv 回填会话。
     history_restored: bool,
+    /// `--resume` 待执行标志（0.1.21 r49）：启动早期镜像尚未水合，立即读
+    /// recent 只能拿到空集；把恢复推迟到水合就绪（或超时兜底）之后再执行。
+    resume_pending: bool,
+    /// 等待水合的超时时刻：到点仍未就绪则用现有镜像执行并说明原因。
+    resume_deadline: Option<Instant>,
 }
 
 impl App {
-    pub fn new(agent_file: &str, gateway: GatewayClient) -> Self {
-        // 记忆后端需在 gateway move 进 Self 之前取一份 clone
-        // （TUI 记忆统一走网关 mem.*，与 CLI 同一后端）。
-        let memory_backend = memory::build_memory(&gateway);
-        log::info!(
-            "memory: backend={} {} records hydrated",
-            memory_backend.backend_name(),
-            memory_backend.len()
-        );
-        // 技能库同源：统一走网关 mem.*（metadata.kind="skill" 分区），
-        // 与 CLI 共享同一记忆后端；同样需在 gateway move 前进 Self 前构造。
-        let skills_backend = skills::build_skill_store(&gateway);
-        log::info!(
-            "skills: backend={} {} skills loaded",
-            skills_backend.backend_name(),
-            skills_backend.len()
-        );
-        // D-11：工具可见性以 daemon 目录为准，后台拉一次（失败不阻塞会话）。
-        toolcat::start(gateway.clone());
-        Self {
-            agent_file: agent_file.to_string(),
-            messages: VecDeque::with_capacity(MAX_CHAT_MESSAGES),
-            input: String::new(),
-            cursor: 0,
-            paste_folds: Vec::new(),
-            active_panel: ActivePanel::Chat,
-            scroll_offset: 0,
-            page_step: 10,
-            chat_scroll_max: 0,
-            follow_new: 0,
-            follow_shown: 0,
-            follow_at_ms: 0,
-            last_total: 0,
-            last_width: 0,
-            mouse_capture: true,
-            hits: crate::engine::hit::HitMap::new(),
-            focus_msg: None,
-            focus_scroll: 0,
-            focus_scroll_max: 0,
-            focus_anchor: None,
-            search_needle: String::new(),
-            search_hits: Vec::new(),
-            search_at: 0,
-            render_degraded: false,
-            browse_expanded: false,
-            gateway,
-            connected: false,
-            link: crate::engine::link::Link::new(),
-            gateway_version: None,
-            turn: 0,
-            tokens: 0,
-            tokens_est: false,
-            cost: 0.0,
-            session_start: Instant::now(),
-            exit_guard: ExitGuard::default(),
-            toasts: ToastQueue::new(),
-            health: HealthTable::new(),
-            banner: Banner::default(),
-            err_agg: ErrAgg::new(),
-            timeline: Timeline::new(),
-            stamp: Stamp::default(),
-            health_rx: None,
-            health_scroll: 0,
-            evo: None,
-            evo_rx: None,
-            evo_scroll: 0,
-            evo_at_ms: 0,
-            selfhost: None,
-            selfhost_rx: None,
-            selfhost_scroll: 0,
-            selfhost_at_ms: 0,
-            last_tool_trace: Vec::new(),
-            trace_scroll: 0,
-            backend_logs: Vec::new(),
-            backend_logs_scroll: 0,
-            backend_rx: None,
-            backend_at_ms: 0,
-            mem_rx: None,
-            clock_ms: 0,
-            fallback: false,
-            leader: Leader::new(),
-            turn_started: Instant::now(),
-            last_turn_elapsed: None,
-            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
-            logs_scroll: 0,
-            cfg_sel: 0,
-            cfg_scroll: 0,
-            plugins_scroll: 0,
-            help_text: build_help_text(),
-            model: load_saved_model().unwrap_or_default(),
-            config_file: format!("{}/config/model.yaml", airy_home()),
-            loading: false,
-            busy_started: Instant::now(),
-            busy_shown_secs: 0.0,
-            stats_at_ms: 0,
-            notice: None,
-            status_message: "Press Enter to start".to_string(),
-            task_mode: false,
-            memory: memory_backend,
-            ime_engine: {
-                let e = ImeEngine::load();
-                if e.is_none() {
-                    log::warn!("ime: 输入法不可用（词典缺失或校验失败），Ctrl+1 无效");
-                }
-                e
-            },
-            ime_active: false,
-            ime_buf: String::new(),
-            ime_cands: Vec::new(),
-            ime_page: 0,
-            ime_pages: 1,
-            ime_sel: 0,
-            flow_phase: FlowPhase::Chat,
-            gccp: GccpState::default(),
-            gccp_pending: None,
-            skills: skills_backend,
-            wizard: wizard::WizardState::new(),
-            pending: None,
-            task_control: TaskControl::Running,
-            task_state: TaskState::Executing,
-            resume_token: None,
-            input_history: Vec::with_capacity(16),
-            history_pos: None,
-            streaming_text: String::new(),
-            stream_tool_events: Vec::new(),
-            stream_reasoning: String::new(),
-            stream_reasoning_model: String::new(),
-            slot_models: Default::default(),
-            slots_degraded: false,
-            slots_rx: None,
-            restore_rx: None,
-            restore_timeline_rx: None,
-            stream_reasoning_start: None,
-            last_reasoning: None,
-            think_scroll: 0,
-            stream_error: None,
-            stream_sanitizer: StreamSanitizer::new(),
-            approvals: Vec::new(),
-            project_context: String::new(),
-            approval_poll_rx: None,
-            boot_rx: None,
-            switch_to_cli: false,
-            hall_board: None,
-            hall_events: Vec::new(),
-            hall_seen: VecDeque::new(),
-            hall_force: false,
-            hall_poll_rx: None,
-            hall_watch_rx: None,
-            hall_error: None,
-            session_tabs: vec![SessionTab {
-                title: String::new(),
-                conv: String::new(),
-                messages: VecDeque::new(),
-                input: String::new(),
-                cursor: 0,
-                scroll_offset: 0,
-                pastes: Vec::new(),
-            }],
-            active_tab: None,
-            chain_pending: None,
-            chain_task: String::new(),
-            ops_pending: None,
-            ops_label: String::new(),
-            board_cursor: 0,
-            board_filter: String::new(),
-            events_cursor: 0,
-            events_filter: String::new(),
-            insert_queue: VecDeque::new(),
-            chat_view: crate::panels::chat::ChatView::new(),
-            msg_seq: 0,
-            landed: None,
-            memory_view: crate::panels::memory::MemoryView::default(),
-            replay: VecDeque::new(),
-            replay_total: 0,
-            replay_at_ms: 0,
-            history_restored: false,
-        }
-    }
 
     /// 记录一条运行时日志（F3 面板展示，不依赖网关 HTTP 端点）。
     pub fn add_log(&mut self, level: &str, message: String) {
@@ -617,16 +506,7 @@ impl App {
 
     /// 按给定时间戳落一条消息（会话恢复复用历史时刻，不伪造当前时间）。
     /// `stamp` 可为 HH:MM:SS 或 RFC3339；无法解析时原样保留，空则记「—」。
-    /// 归属当前回合（见 [`App::insert_message`] 的排序约束）。
     fn add_message_at(&mut self, role: MessageRole, content: String, stamp: &str) {
-        let turn = self.turn;
-        self.insert_message(role, content, stamp, turn);
-    }
-
-    /// 按回合归属落屏（IS-24）：消息插入到「最后一个 `turn` 不大于本消息
-    /// 回合」的位置，表恒按 (turn, id) 有序。带外到达的回复（回合结算、
-    /// 历史回放）因此回到自己的回合行区间，不会挂到后一回合的消息下。
-    fn insert_message(&mut self, role: MessageRole, content: String, stamp: &str, turn: u64) {
         let timestamp = if stamp.is_empty() {
             "—".to_string()
         } else if stamp.len() == 8 && stamp.as_bytes().get(2) == Some(&b':') {
@@ -656,20 +536,13 @@ impl App {
             content,
             timestamp,
             id: self.msg_seq,
-            turn,
             original_bytes,
         };
 
         if self.messages.len() >= MAX_CHAT_MESSAGES {
             self.messages.pop_front();
         }
-        // 有序插入：跳过所有不晚于本回合的消息（同回合内 id 已单调）。
-        let at = self
-            .messages
-            .iter()
-            .position(|m| m.turn > turn)
-            .unwrap_or(self.messages.len());
-        self.messages.insert(at, msg);
+        self.messages.push_back(msg);
         // 新消息不强制回底（P2-B）：用户正在向上滚动阅读时不打断视线。
         // scroll_offset 语义为「距底部向上滚的行数」，0 = 最新位置；
         // 用户在底部（0）时无需改动——lines 增长使 max_offset 增加，

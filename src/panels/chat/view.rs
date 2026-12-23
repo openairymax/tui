@@ -16,15 +16,19 @@
 //
 // 0.1.19 U10（§6.10 #3）：视口外旧回合只保留行高摘要，已物化的完整块
 // 最多保留 RETAINED_TURNS_LIMIT 条；上滚重新进入视口时按需重新投影。
+//
+// X2-17a：复用判定同时看稳定 id 与内容签名——同 id 内容变化（会话恢复的
+// upsert、就地补写）不得命中旧行。
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
 
-use crate::app::{App, MessageRole};
+use crate::app::{App, ChatMessage, MessageRole};
 use crate::budget::{MAX_CELLS_PER_TURN, RETAINED_TURNS_LIMIT};
 use crate::engine::block::{slice_out, Index};
 use crate::engine::window::{self, Span as Win};
@@ -46,13 +50,34 @@ pub(crate) struct ChatFrame {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) total: usize,
     pub(crate) from_top: usize,
+    /// 视口内工具卡的行区间（相对视口首行，右开）与消息 id（X5-11a）。
+    pub(crate) cards: Vec<(u16, u16, u64)>,
 }
 
-/// 已物化回合块：`compact` 参与键，块高缓存与物化缓存同一失效口径。
+/// 已物化回合块：`compact`、逐条展开态与内容签名共同参与复用判定，
+/// 任一不符即重投影。
 struct Cell {
     id: u64,
     compact: bool,
+    expanded: bool,
+    sig: u64,
     lines: Vec<Line<'static>>,
+}
+
+/// 块内容签名（X2-17a）：身份只能证明「是同一条消息」，不能证明「内容没变」。
+/// 渲染相关字段（角色/时间戳/原始字节数/长度）加内容首尾各 32 字节采样，
+/// 保持每帧 O(1)——对整段内容做全量哈希会把逐帧成本拉回与历史字节数成正比，
+/// 反而抵消虚拟化收益。
+fn sig(msg: &ChatMessage) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&msg.role).hash(&mut h);
+    msg.timestamp.hash(&mut h);
+    msg.original_bytes.hash(&mut h);
+    msg.content.len().hash(&mut h);
+    let bytes = msg.content.as_bytes();
+    bytes[..bytes.len().min(32)].hash(&mut h);
+    bytes[bytes.len().saturating_sub(32)..].hash(&mut h);
+    h.finish()
 }
 
 /// 对话虚拟视图：按消息稳定 id 缓存（compact, 折叠后行数）。
@@ -63,7 +88,7 @@ struct Cell {
 pub struct ChatView {
     width: usize,
     expanded: bool,
-    heights: HashMap<u64, (bool, u32)>,
+    heights: HashMap<u64, (bool, bool, u64, u32)>,
     /// 已物化旧回合（LRU 序）：视口外最多保留 RETAINED_TURNS_LIMIT 条。
     cells: VecDeque<Cell>,
     /// 行高缓存是否已完整走完一帧；冷启动首帧据此启用 30 条初帧预算。
@@ -72,6 +97,12 @@ pub struct ChatView {
     measured: u64,
     #[cfg(test)]
     rendered: u64,
+    /// 本帧复用的已物化行数（X2-17b）。
+    #[cfg(test)]
+    reused: u64,
+    /// 本帧重新投影的行数（X2-17b）。
+    #[cfg(test)]
+    fresh: u64,
 }
 
 impl ChatView {
@@ -87,7 +118,34 @@ impl ChatView {
         viewport: usize,
         all: bool,
     ) -> ChatFrame {
-        self.sync(width, app.browse_expanded);
+        self.layout_from(
+            app,
+            width,
+            viewport,
+            all,
+            app.scroll_offset,
+            app.browse_expanded,
+        )
+    }
+
+    /// 指定滚动偏移与展开态的布局（X8-04a）：全量会话视图与对话区共用
+    /// 同一虚拟视图和行高缓存，仅「距底偏移 / 是否展开折叠」由调用方给出。
+    /// 这样 Ctrl+O 回看长会话不会另起一套测量，切换视图也只多一次缓存失效。
+    pub(crate) fn layout_from(
+        &mut self,
+        app: &App,
+        width: usize,
+        viewport: usize,
+        all: bool,
+        scroll: u16,
+        expanded: bool,
+    ) -> ChatFrame {
+        self.sync(width, expanded);
+        #[cfg(test)]
+        {
+            self.reused = 0;
+            self.fresh = 0;
+        }
 
         let mut head: Vec<Line<'static>> = Vec::new();
         flow::render_header(&mut head, app, width);
@@ -110,7 +168,7 @@ impl ChatView {
         let total = idx.end() + tail.len();
         // 行级滚动语义：scroll_offset 为「距底部向上滚的行数」，反转为距顶偏移
         let max_offset = total.saturating_sub(viewport);
-        let from_top = max_offset.saturating_sub((app.scroll_offset as usize).min(max_offset));
+        let from_top = max_offset.saturating_sub((scroll as usize).min(max_offset));
         let (w0, w1) = if all {
             (0, total)
         } else {
@@ -137,10 +195,20 @@ impl ChatView {
             slice_out(&mut lines, &welcome_seg, head.len(), w0, w1);
         }
         let mut seg: Vec<Line<'static>> = Vec::new();
+        let mut cards: Vec<(u16, u16, u64)> = Vec::new();
         for at in win.start..win.end {
             seg.clear();
             self.push_block(app, at, width, &mut seg, !all);
-            slice_out(&mut lines, &seg, idx.start(at), w0, w1);
+            let b0 = idx.start(at);
+            slice_out(&mut lines, &seg, b0, w0, w1);
+            // 卡片落格：只记与视口相交的工具卡（X5-11a 点击反查）。
+            if !all && block::is_tool(app.messages[at].role) {
+                let lo = b0.max(w0);
+                let hi = (b0 + seg.len()).min(w1);
+                if lo < hi {
+                    cards.push(((lo - w0) as u16, (hi - w0) as u16, app.messages[at].id));
+                }
+            }
         }
         slice_out(&mut lines, &tail, idx.end(), w0, w1);
 
@@ -151,6 +219,7 @@ impl ChatView {
             lines,
             total,
             from_top,
+            cards,
         }
     }
 
@@ -164,19 +233,30 @@ impl ChatView {
         };
         let compact =
             idx > 0 && block::is_tool(app.messages[idx - 1].role) && block::is_tool(msg.role);
+        let sig = sig(msg);
+        let expanded = self.expanded || app.expanded_cards.contains(&msg.id);
         let body = match self.heights.get(&msg.id) {
-            Some((c, h)) if *c == compact => *h,
-            _ => self.measure(app, idx, width, compact),
+            Some((c, e, s, h)) if *c == compact && *e == expanded && *s == sig => *h,
+            _ => self.measure(app, idx, width, compact, expanded, sig),
         };
         sep + body
     }
 
     /// 物化一次测量块高并写入缓存（与窗口物化走同一渲染路径，保证一致）。
-    fn measure(&mut self, app: &App, idx: usize, width: usize, compact: bool) -> u32 {
+    fn measure(
+        &mut self,
+        app: &App,
+        idx: usize,
+        width: usize,
+        compact: bool,
+        expanded: bool,
+        sig: u64,
+    ) -> u32 {
         let mut seg: Vec<Line<'static>> = Vec::new();
-        self.body(app, idx, width, compact, &mut seg);
+        self.body(app, idx, width, compact, expanded, &mut seg);
         let h = seg.len() as u32;
-        self.heights.insert(app.messages[idx].id, (compact, h));
+        self.heights
+            .insert(app.messages[idx].id, (compact, expanded, sig, h));
         #[cfg(test)]
         {
             self.measured += 1;
@@ -200,10 +280,11 @@ impl ChatView {
         }
         let compact =
             idx > 0 && block::is_tool(app.messages[idx - 1].role) && block::is_tool(msg.role);
+        let expanded = self.expanded || app.expanded_cards.contains(&msg.id);
         if cache {
             self.cell(app, idx, width, compact, out);
         } else {
-            self.body(app, idx, width, compact, out);
+            self.body(app, idx, width, compact, expanded, out);
         }
     }
 
@@ -217,23 +298,35 @@ impl ChatView {
         out: &mut Vec<Line<'static>>,
     ) {
         let id = app.messages[idx].id;
+        let sig = sig(&app.messages[idx]);
+        let expanded = self.expanded || app.expanded_cards.contains(&id);
         let hit = self
             .cells
             .iter()
-            .position(|c| c.id == id && c.compact == compact);
+            .position(|c| c.id == id && c.compact == compact && c.expanded == expanded && c.sig == sig);
         if let Some(pos) = hit {
             if let Some(cell) = self.cells.remove(pos) {
                 out.extend(cell.lines.iter().cloned());
+                #[cfg(test)]
+                {
+                    self.reused += cell.lines.len() as u64;
+                }
                 self.cells.push_back(cell);
             }
             return;
         }
         let mut seg: Vec<Line<'static>> = Vec::new();
-        self.body(app, idx, width, compact, &mut seg);
+        self.body(app, idx, width, compact, expanded, &mut seg);
         out.extend(seg.iter().cloned());
+        #[cfg(test)]
+        {
+            self.fresh += seg.len() as u64;
+        }
         self.cells.push_back(Cell {
             id,
             compact,
+            expanded,
+            sig,
             lines: seg,
         });
         #[cfg(test)]
@@ -277,11 +370,12 @@ impl ChatView {
         idx: usize,
         width: usize,
         compact: bool,
+        expanded: bool,
         out: &mut Vec<Line<'static>>,
     ) {
         let base = out.len();
-        block::render(out, &app.messages[idx], width, compact, self.expanded);
-        if self.expanded {
+        block::render(out, &app.messages[idx], width, compact, expanded);
+        if expanded {
             return;
         }
         let len = out.len() - base;
@@ -320,6 +414,17 @@ impl ChatView {
             None => self.heights.clear(),
         }
     }
+
+    /// 本帧行复用率（X2-17b）：复用行 ÷ 投影行总数；无投影行时视为全复用。
+    /// 只读本帧计数，供用例量化「未变行跳过」的实效。
+    #[cfg(test)]
+    fn reuse_rate(&self) -> f64 {
+        let total = self.reused + self.fresh;
+        if total == 0 {
+            return 1.0;
+        }
+        self.reused as f64 / total as f64
+    }
 }
 
 #[cfg(test)]
@@ -331,8 +436,7 @@ mod tests {
     /// 与 app 模块既有测试同一范式）。
     fn make_app() -> (App, crate::test_env::Home) {
         let home = crate::test_env::Home::new("chat-view");
-        let gw = crate::client::GatewayClient::new("http://127.0.0.1:1").expect("gateway client");
-        let app = App::new("agents/main.agent.yaml", gw);
+        let app = App::new("agents/main.agent.yaml");
         (app, home)
     }
 
@@ -389,6 +493,26 @@ mod tests {
                 "虚拟窗口与全量切片不一致(scroll={scroll})"
             );
         }
+    }
+
+    /// X2-17a：同 id 内容变化必须重投影，不得复用旧行。
+    #[test]
+    fn changed_content_is_not_reused() {
+        let (mut app, _h) = make_app();
+        fill(&mut app, 60);
+        let mut view = ChatView::new();
+        let before = view.layout(&app, 80, 30, false);
+        let at = app.messages.len() - 1;
+        app.messages[at].content.push_str("\n\n追加一段以改变块高");
+        let after = view.layout(&app, 80, 30, false);
+        let text: String = after
+            .lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("追加一段以改变块高"), "内容变化应重投影");
+        assert!(after.total > before.total, "块高变化应反映到总行数");
     }
 
     /// 行高缓存增量性：同尺寸第二帧零测量；新增仅测一条；变宽全量重测。
@@ -458,7 +582,7 @@ mod tests {
         let mut view = ChatView::new();
         let frame = view.layout(&app, 80, 30, true);
         let id = app.messages.back().expect("message").id;
-        let (_, h) = view.heights.get(&id).copied().expect("height cached");
+        let (_, _, _, h) = view.heights.get(&id).copied().expect("height cached");
         assert_eq!(
             h as usize,
             crate::budget::MAX_CELLS_PER_TURN,
@@ -472,7 +596,7 @@ mod tests {
 
         app.browse_expanded = true;
         let full = view.layout(&app, 80, 30, true);
-        let (_, h) = view.heights.get(&id).copied().expect("height cached");
+        let (_, _, _, h) = view.heights.get(&id).copied().expect("height cached");
         assert!(
             h as usize > crate::budget::MAX_CELLS_PER_TURN,
             "展开态应取全量: {h}"
@@ -671,5 +795,60 @@ mod tests {
         app.scroll_offset = 500;
         view.layout(&app, 80, 30, false);
         assert!(view.rendered > first, "上滚应重新投影旧回合");
+    }
+
+    /// IS-13：物化只发生在视口（及投影预算）内，离屏历史只留行高摘要。
+    #[test]
+    fn offscreen_blocks_stay_unmaterialized() {
+        let (mut app, _h) = make_app();
+        fill(&mut app, 1200);
+        let mut view = ChatView::new();
+        let budget = crate::budget::MAX_PROJECTED_TURNS as u64;
+        view.layout(&app, 80, 30, false);
+        let first = view.rendered;
+        assert!(first > 0, "首帧应物化可见块");
+        assert!(first <= budget, "首帧物化块数应受投影预算约束: {first}");
+        assert!(
+            first < app.messages.len() as u64 / 4,
+            "离屏历史不得物化: {first} / {}",
+            app.messages.len()
+        );
+        view.layout(&app, 80, 30, false);
+        assert_eq!(view.rendered, first, "同视口不得重复物化");
+        app.scroll_offset = u16::MAX;
+        view.layout(&app, 80, 30, false);
+        assert!(
+            view.rendered - first <= budget,
+            "跳转后新物化块数受预算约束: {}",
+            view.rendered - first
+        );
+        assert!(
+            view.rendered < app.messages.len() as u64 / 4,
+            "累计物化仍应远离全量: {} / {}",
+            view.rendered,
+            app.messages.len()
+        );
+    }
+
+    /// X2-17b：同视口第二帧不产生新行（复用率 1.0）；改末条内容后
+    /// 该块重新投影，复用率下降但仍小于 1。
+    #[test]
+    fn reuse_rate_tracks_row_reuse() {
+        let (mut app, _h) = make_app();
+        fill(&mut app, 1200);
+        let mut view = ChatView::new();
+        view.layout(&app, 80, 30, false);
+        assert!(view.fresh > 0, "首帧应投影可见行");
+        view.layout(&app, 80, 30, false);
+        assert_eq!(view.fresh, 0, "同视口第二帧不得重新投影任何行");
+        assert!(view.reused > 0, "第二帧应全部命中已物化块");
+        assert_eq!(view.reuse_rate(), 1.0);
+
+        let at = app.messages.len() - 1;
+        app.messages[at].content.push_str("\n\n追加一段以改变块高");
+        view.layout(&app, 80, 30, false);
+        assert!(view.fresh > 0, "内容变化应重新投影该块");
+        let rate = view.reuse_rate();
+        assert!(rate > 0.5 && rate < 1.0, "复用率应下降但不塌陷: {rate}");
     }
 }

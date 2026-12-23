@@ -6,6 +6,8 @@
 // 会话与多标签：项目上下文加载、历史会话恢复、向导接入、tab 槽位存取。
 // 布局落盘与经 mem_d 的历史还原在 session_store（D-14）。
 
+use crate::engine::session::SessionView;
+
 use super::*;
 
 impl App {
@@ -39,21 +41,82 @@ impl App {
         false
     }
 
+    /// 登记一次 `--resume` 请求（0.1.21 r49）：不在启动早期立即执行。
+    ///
+    /// 启动时 `refresh_mem_mirrors` 刚下发，镜像为空；此刻读 recent 必然
+    /// 得 0 条，旧实现因此把 `--resume` 变成「空操作 + 一句没历史」。改为
+    /// 置待办，由主循环在镜像就绪后调用 `poll_resume` 真正执行；超过
+    /// `RESUME_WAIT_MS` 仍未就绪则用现有镜像兜底，避免网关不可用时无声等待。
+    pub fn request_resume(&mut self, now: Instant) {
+        self.resume_pending = true;
+        self.resume_deadline = Some(now + Duration::from_millis(crate::budget::RESUME_WAIT_MS));
+        log::info!("resume_session: deferred until memory hydrate ready");
+    }
+
+    /// 推进 `--resume` 待办，返回是否执行了恢复（供主循环补帧）。
+    ///
+    /// 就绪即执行；未就绪但已过等待窗口则兜底执行（此时镜像可能是部分
+    /// 数据，恢复条数以实际读出为准，不谎报）。
+    pub fn poll_resume(&mut self, now: Instant) -> bool {
+        if !self.resume_pending {
+            return false;
+        }
+        let expired = self.resume_deadline.is_some_and(|t| now >= t);
+        if !self.memory.is_ready() && !expired {
+            return false;
+        }
+        self.resume_pending = false;
+        self.resume_deadline = None;
+        let n = self.resume_session();
+        log::info!("resume_session: executed after hydrate (ready={}, n={n})", self.memory.is_ready());
+        true
+    }
+
     /// 会话恢复（--resume）：把记忆库最近的对话入回放队列，由主循环
     /// 100ms 节流逐条上屏（§6.1 #2），历史时间戳原样复用（§6.6 #5）。
     ///
     /// 对标 Codex sessions / Claude /resume：恢复最近 user/assistant 轮次
     /// （上限 30 条），新会话开篇即可看到上次上下文。
+    ///
+    /// 优先按当前 tab 的 conv 取记录（多会话下不串话）；该 conv 无记录时
+    /// 回退到全局最近 30 条（首启无布局的场景）。若历史已由 D-14 的
+    /// `restore_history` 按 conv 回填，则只补记账、不重复入队回放。
     pub fn resume_session(&mut self) -> usize {
-        let recent = self.memory.recent(30);
+        let conv = self.active_conv();
+        let mut recent = match conv.as_deref() {
+            Some(c) => self.memory.records_of(c),
+            None => Vec::new(),
+        };
         if recent.is_empty() {
+            recent = self.memory.recent(30);
+        }
+        recent.truncate(30);
+        let count = recent
+            .iter()
+            .filter(|r| r.role == "user" || r.role == "assistant")
+            .count();
+        if self.history_restored {
+            if count == 0 {
+                self.add_message(
+                    MessageRole::System,
+                    "没有可恢复的历史会话（--resume 未找到记忆）。".to_string(),
+                );
+            } else {
+                self.add_message(
+                    MessageRole::System,
+                    format!("已恢复最近会话（{count} 条历史）。"),
+                );
+            }
+            return count;
+        }
+        if count == 0 {
             self.add_message(
                 MessageRole::System,
                 "没有可恢复的历史会话（--resume 未找到记忆）。".to_string(),
             );
             return 0;
         }
-        let mut count = 0;
+        let mut queued = 0;
         for rec in recent.iter().rev() {
             let role = match rec.role.as_str() {
                 "user" => MessageRole::User,
@@ -64,12 +127,12 @@ impl App {
              * 的 reasoning 字段只取 content，推理原文不得借恢复通道上屏。 */
             self.replay
                 .push_back((role, rec.content.clone(), rec.timestamp.clone()));
-            count += 1;
+            queued += 1;
         }
-        self.replay_total = count;
+        self.replay_total = queued;
         self.replay_at_ms = 0;
-        log::info!("resume_session: queued {} messages", count);
-        count
+        log::info!("resume_session: queued {} messages", queued);
+        queued
     }
 
     /// 回放泵（§6.1 #2）：每 `REPLAY_INTERVAL_MS` 上屏一条；排空时落
@@ -83,9 +146,7 @@ impl App {
         }
         self.replay_at_ms = now_ms;
         if let Some((role, text, stamp)) = self.replay.pop_front() {
-            // 历史回合归属 0（早于任何在线回合）：回放期间用户若已发出新消息，
-            // 历史仍落在其之前，而不是按到达顺序追加到末尾（IS-24）。
-            self.insert_message(role, text, &stamp, ChatMessage::HIST_TURN);
+            self.add_message_at(role, text, &stamp);
         }
         if self.replay.is_empty() {
             let total = self.replay_total;
@@ -96,11 +157,6 @@ impl App {
                 format!("已补账恢复 {total} 条历史。继续对话或发送新消息。"),
             );
         }
-    }
-
-    /// 回放剩余条数（渲染骨架行「回放中 · N 条」）。
-    pub fn replay_left(&self) -> usize {
-        self.replay.len()
     }
 
     /// 重新打开首次启动向导（/hiairy 命令触发）。
@@ -114,14 +170,6 @@ impl App {
     /// API Key 与模型表已由向导直接写回 secrets.env / model.yaml（llm_d 热加载），
     /// 此处仅同步当前会话模型并记录日志。
     pub fn apply_wizard_result(&mut self, r: &crate::wizard::WizardResult) {
-        if let Some(err) = r.error.as_deref() {
-            // 落盘失败必须如实告知并保持未配置，不能只写日志后声称已完成
-            self.add_log("ERROR", format!("向导配置失败：{}", err));
-            self.add_message(
-                MessageRole::System,
-                format!("模型配置未写入：{}。可在 /config 中重试。", err),
-            );
-        }
         if !r.model.is_empty() {
             self.model = r.model.clone();
             persist_model(&self.model);
@@ -186,23 +234,50 @@ impl App {
         self.active_tab = if i == 0 { None } else { Some(i) };
     }
 
-    /// tab 总数（含主会话，恒 ≥1）。
-    pub fn tab_count(&self) -> usize {
-        self.session_tabs.len()
+    /// 会话呈现快照（0.1.21 X1-26a）：会话状态的唯一读出口。
+    ///
+    /// 渲染侧一律先取本快照再读字段，不再直接访问 `session_tabs` 或会话
+    /// 访问器。当前会话的消息数取主字段 live 长度（既有 list_tabs 语义）。
+    pub(crate) fn session_view(&self) -> SessionView {
+        let cur = self.current_tab_index();
+        let rows: Vec<(String, usize)> = self
+            .session_tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let live = if i == cur {
+                    self.messages.len()
+                } else {
+                    t.messages.len()
+                };
+                (t.title.clone(), live)
+            })
+            .collect();
+        SessionView::new(rows, cur, self.replay.len())
     }
 
-    /// 指定 tab 的展示标题（无标题回退「会话 N」；tab 栏渲染用）。
-    pub fn tab_title(&self, i: usize) -> String {
-        self.session_tabs
-            .get(i)
-            .map(|t| {
-                if t.title.is_empty() {
-                    format!("会话 {}", i + 1)
-                } else {
-                    t.title.clone()
-                }
-            })
-            .unwrap_or_default()
+    /// 记忆水合所需：各 tab 的会话标识，按首次出现去重并保持 tab 顺序。
+    ///
+    /// 这是会话归属层对水合路径的窄口径导出——`session_view()` 只承载渲染
+    /// 字段（X1-26a），把 conv 塞进每帧快照会让呈现侧多一次无谓分配。
+    pub(super) fn conv_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in &self.session_tabs {
+            if !t.conv.is_empty() && !out.iter().any(|c| c == &t.conv) {
+                out.push(t.conv.clone());
+            }
+        }
+        out
+    }
+
+    /// 首条用户消息派生会话标题（tab 栏展示）；已有标题不覆盖。
+    pub(super) fn seed_tab_title(&mut self, text: &str) {
+        let i = self.current_tab_index();
+        if let Some(tab) = self.session_tabs.get_mut(i) {
+            if tab.title.is_empty() {
+                tab.title = derive_session_title(text);
+            }
+        }
     }
 
     /// Ctrl+T：新建会话 tab。当前对话（有内容时）保留为 tab，开启空白新会话。
@@ -279,7 +354,11 @@ impl App {
         self.stream_tool_events.clear();
         self.add_log(
             "INFO",
-            format!("切换到会话 tab {}（{}）", n, self.tab_title(target)),
+            format!(
+                "切换到会话 tab {}（{}）",
+                n,
+                self.session_view().tab_title(target)
+            ),
         );
         self.persist_tabs();
     }
@@ -314,7 +393,7 @@ impl App {
             );
             return;
         }
-        let title = self.tab_title(cur);
+        let title = self.session_view().tab_title(cur).to_string();
         self.session_tabs.remove(cur);
         let next = cur.min(self.session_tabs.len() - 1);
         self.messages.clear();
@@ -325,7 +404,11 @@ impl App {
         self.persist_tabs();
         self.add_message(
             MessageRole::System,
-            format!("已关闭会话「{}」，切换到 {}。", title, self.tab_title(next)),
+            format!(
+                "已关闭会话「{}」，切换到 {}。",
+                title,
+                self.session_view().tab_title(next)
+            ),
         );
     }
 
@@ -342,27 +425,8 @@ impl App {
         }
         self.add_message(
             MessageRole::System,
-            format!("会话已重命名为「{}」。", self.tab_title(i)),
+            format!("会话已重命名为「{}」。", self.session_view().tab_title(i)),
         );
         self.persist_tabs();
-    }
-
-    /// /sessions：列出全部会话（序号 · 标题 · 消息数，当前会话标记）。
-    pub fn list_tabs(&self) -> String {
-        let cur = self.current_tab_index();
-        self.session_tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let live = if i == cur {
-                    self.messages.len()
-                } else {
-                    t.messages.len()
-                };
-                let mark = if i == cur { "◂" } else { " " };
-                format!("{} [{}] {}（{} 条）", mark, i + 1, self.tab_title(i), live)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 }

@@ -129,6 +129,54 @@ impl App {
         self.add_log("INFO", "状态查询（/status）".to_string());
     }
 
+    /// /theme 命令：查看（无参数）或切换（/theme dark|light|contrast）主题。
+    ///
+    /// 切换即时生效（渲染取色每次读当前档位，不重建终端、不打断输入）；
+    /// 只影响本进程，重启后回到 AIRY_TUI_THEME / 探测结论——持久偏好
+    /// 仍由 AIRY_TUI_THEME 表达，避免 TUI 另造一份配置权威。
+    pub(super) fn cmd_theme(&mut self, input: &str) {
+        use crate::style::ThemeMode;
+        let arg = input
+            .trim_start_matches("/theme")
+            .trim()
+            .to_ascii_lowercase();
+        let current = ThemeMode::current();
+        if arg.is_empty() {
+            let name = match current {
+                ThemeMode::Dark => "dark（暖石）",
+                ThemeMode::Light => "light（羊皮纸）",
+                ThemeMode::Contrast => "contrast（高对比）",
+            };
+            self.add_message(
+                MessageRole::System,
+                format!(
+                    "当前主题：{}\n切换：/theme <dark|light|contrast>（仅本进程；持久偏好用 AIRY_TUI_THEME）",
+                    name
+                ),
+            );
+            return;
+        }
+        let mode = match arg.as_str() {
+            "dark" | "深色" => ThemeMode::Dark,
+            "light" | "浅色" => ThemeMode::Light,
+            "contrast" | "high" | "hc" | "high-contrast" | "高对比" => ThemeMode::Contrast,
+            _ => {
+                self.add_message(
+                    MessageRole::System,
+                    format!("未知主题：{}（可选 dark / light / contrast）", arg),
+                );
+                return;
+            }
+        };
+        mode.set();
+        self.add_log("INFO", format!("主题切换为 {:?}（/theme）", mode));
+        self.add_message(
+            MessageRole::System,
+            format!("主题已切换：{:?}（仅本进程；持久偏好用 AIRY_TUI_THEME）", mode),
+        );
+        self.toast(format!("主题已切换：{:?}", mode));
+    }
+
     /// /skills 命令：列出共享技能库（任务成功后自动沉淀的可复用技能）。
     pub(super) fn cmd_skills(&mut self) {
         let list = self.skills.list();
@@ -155,77 +203,78 @@ impl App {
     }
 
     /// /chain 命令：无参数列出 hall_store 任务（最新在前）；带 task_id 回放该任务
-    /// 全部类别事件（按 gseq 因果序 = 决策链）。数据经 gateway hall.tasks/hall.replay。
+    /// 全部类别事件（按 gseq 因果序 = 决策链）。
     ///
-    /// 结果异步返回：先给"读取中"提示，poll_chain 消费后渲染进对话区。
+    /// 读经观察面 query 帧下发（hall.tasks / hall.replay），应答由 poll_chain
+    /// 摘取后渲染进对话区——命令本身不再持有网关客户端。
     pub(super) fn cmd_chain(&mut self, input: &str) {
         let arg = input[6..].trim().to_string();
         if self.chain_pending.is_some() {
             self.add_message(MessageRole::System, "决策链查询进行中，请稍候…".to_string());
             return;
         }
-        let gw = self.gateway.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
         self.chain_task = arg.clone();
-        if arg.is_empty() {
+        let list = arg.is_empty();
+        let sent = if list {
             self.add_message(MessageRole::System, "正在读取任务列表…".to_string());
-            tokio::spawn(async move {
-                let _ = tx.send(ChainOutcome::Tasks(gw.hall_tasks().await));
-            });
+            self.send_query("chain.tasks", "hall.tasks", &serde_json::json!({}))
         } else {
             self.add_message(
                 MessageRole::System,
                 format!("正在回放决策链（task_id={}）…", arg),
             );
-            tokio::spawn(async move {
-                let _ = tx.send(ChainOutcome::Events(gw.hall_replay(&arg, None).await));
-            });
+            self.send_query(
+                "chain.replay",
+                "hall.replay",
+                &serde_json::json!({ "task_id": arg }),
+            )
+        };
+        match sent {
+            Ok(()) => self.chain_pending = Some(list),
+            Err(e) => self.add_message(MessageRole::System, format!("决策链查询下发失败：{}", e)),
         }
-        self.chain_pending = Some(rx);
     }
 
-    /// /daemons：14 个 daemon 命名空间经 gateway health_check 聚合在线
-    /// 状态（0.1.9 M4 整编口径，清单见 OPS_DAEMON_NS；gateway_d 自身以
+    /// /daemons：14 个 daemon 命名空间经 health_check 聚合在线状态
+    /// （0.1.9 M4 整编口径，清单见 OPS_DAEMON_NS；gateway_d 自身以
     /// 连接状态呈现）。
     ///
-    /// 结果异步返回：先给"检查中"提示，poll_ops 消费后渲染进对话区。
+    /// 每域一条查询帧（`ops.daemon.{i}`），应答由 poll_ops 汇总渲染。
     pub(super) fn cmd_daemons(&mut self) {
-        if self.ops_pending.is_some() {
+        if self.ops_q.is_some() {
             self.add_message(MessageRole::System, "运维命令执行中，请稍候…".to_string());
             return;
         }
         self.ops_label = "daemons".to_string();
         self.add_message(MessageRole::System, "正在检查 daemon 在线状态…".to_string());
-        let gw = self.gateway.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let mut results = Vec::new();
-            for ns in OPS_DAEMON_NS {
-                let r = gw
-                    .rpc_call(&format!("{}.health_check", ns), serde_json::json!({}))
-                    .await;
-                results.push((ns.to_string(), r));
+        let mut pending = Vec::new();
+        for (i, ns) in OPS_DAEMON_NS.iter().enumerate() {
+            let id = format!("ops.daemon.{i}");
+            let method = format!("{ns}.health_check");
+            if let Err(e) = self.send_query(&id, &method, &serde_json::json!({})) {
+                self.add_message(MessageRole::System, format!("daemon 检查下发失败：{}", e));
+                return;
             }
-            let _ = tx.send(OpsOutcome::Daemons(results));
+            pending.push((ns.to_string(), id));
+        }
+        self.ops_q = Some(OpsStage::Daemons {
+            pending,
+            results: Vec::new(),
         });
-        self.ops_pending = Some(rx);
     }
 
     /// 通用运维方法调用（/agents /tools /models /mem /rpc 共用）。
     pub(super) fn cmd_ops_call(&mut self, method: &str, params: serde_json::Value) {
-        if self.ops_pending.is_some() {
+        if self.ops_q.is_some() {
             self.add_message(MessageRole::System, "运维命令执行中，请稍候…".to_string());
             return;
         }
         self.ops_label = method.to_string();
         self.add_message(MessageRole::System, format!("正在调用 {} …", method));
-        let method_owned = method.to_string();
-        let gw = self.gateway.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _ = tx.send(OpsOutcome::Call(gw.rpc_call(&method_owned, params).await));
-        });
-        self.ops_pending = Some(rx);
+        match self.send_query("ops.call", method, &params) {
+            Ok(()) => self.ops_q = Some(OpsStage::Call),
+            Err(e) => self.add_message(MessageRole::System, format!("{} 下发失败：{}", method, e)),
+        }
     }
 
     /// /rpc <ns>.<method> [json]：通用 JSON-RPC 直调（对齐 C CLI /rpc）。
@@ -262,7 +311,6 @@ impl App {
     pub fn open_trace(&mut self) {
         self.active_panel = ActivePanel::Trace;
         self.trace_scroll = 0;
-        self.stop_hall_watch();
     }
 
     /// 工具轨迹面板滚动（↑ ↓ / PgUp PgDn，Esc 返回对话区）。
@@ -286,64 +334,171 @@ impl App {
     ///
     /// mem.search 只回 record_id + score（正文不随行），与 C CLI 同法逐条
     /// mem.get 补齐后在对话区呈现可读命中列表；失败原因原样回显，不臆造。
+    /// 两段查询都经观察面 query 帧下发（mem.search / mem.get），应答由
+    /// poll_mem 摘取，命令本身不再持有网关客户端。
     pub(super) fn cmd_mem_search(&mut self, query: &str) {
-        if self.mem_rx.is_some() {
+        if self.mem_q.is_some() {
             self.toast("记忆检索进行中，请稍候");
             return;
         }
-        let gw = self.gateway.clone();
-        let q = query.to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _ = tx.send(mem_fetch(gw, &q).await);
-        });
-        self.mem_rx = Some(rx);
-    }
-
-    /// 消费 /mem 检索回包（主循环每帧调用）。
-    pub fn poll_mem(&mut self) {
-        let Some(mut rx) = self.mem_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(MemOutcome::Hits(hits)) => {
-                self.add_message(MessageRole::System, mem_hits_text(&hits));
+        let params = serde_json::json!({ "query": query, "limit": MEM_HITS_MAX });
+        match self.send_query("mem.search", "mem.search", &params) {
+            Ok(()) => {
+                self.mem_q = Some(MemStage::Search {
+                    query: query.to_string(),
+                    deadline_ms: self.clock_ms + MEM_TIMEOUT_MS,
+                });
             }
-            Ok(MemOutcome::Failed(reason)) => {
-                self.add_message(MessageRole::System, format!("记忆检索失败：{reason}"));
+            Err(e) => {
+                self.add_message(MessageRole::System, format!("记忆检索失败：{e}"));
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => self.mem_rx = Some(rx),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
         }
     }
 
-    /// 技能投递失败回报（IS-12）：后台重投用尽后把「镜像里有、网关没有」
-    /// 的事实写进对话区。不披露就等于默认那句「已沉淀」是真的。
-    pub fn poll_skills(&mut self) {
-        for n in self.skills.take_notices() {
+    /// 推进 /mem 检索（主循环每帧调用）：search 应答 → 并行 get → 汇总渲染。
+    pub fn poll_mem(&mut self) {
+        match self.mem_q.take() {
+            None => {}
+            Some(MemStage::Search { query, deadline_ms }) => match self.take_query("mem.search") {
+                Some(Ok(v)) => self.mem_begin_gets(query, v),
+                Some(Err(e)) => {
+                    self.add_message(MessageRole::System, format!("记忆检索失败：{e}"));
+                }
+                None if !self.pipe_alive() => {
+                    self.add_message(MessageRole::System, "记忆检索失败：事件管道不可用".to_string());
+                }
+                None if self.clock_ms > deadline_ms => {
+                    self.add_message(MessageRole::System, "记忆检索失败：检索超时".to_string());
+                }
+                None => {
+                    self.mem_q = Some(MemStage::Search { query, deadline_ms });
+                }
+            },
+            Some(st @ MemStage::Gets { .. }) => self.mem_collect_gets(st),
+        }
+    }
+
+    /// search 应答落地：解析命中 id，逐条下发 mem.get（id 由序号派生）。
+    fn mem_begin_gets(&mut self, query: String, v: serde_json::Value) {
+        let raw = v
+            .get("results")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total = v
+            .get("total")
+            .and_then(|t| t.as_u64())
+            .unwrap_or(raw.len() as u64);
+        let mut pending: Vec<(String, String, f64)> = Vec::new();
+        for (i, h) in raw.iter().take(MEM_HITS_MAX).enumerate() {
+            let Some(rid) = h.get("record_id").and_then(|r| r.as_str()) else {
+                continue;
+            };
+            let score = h.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+            let id = format!("mem.get.{i}");
+            let params = serde_json::json!({ "record_id": rid });
+            if let Err(e) = self.send_query(&id, "mem.get", &params) {
+                self.add_message(MessageRole::System, format!("记忆检索失败：{e}"));
+                return;
+            }
+            pending.push((id, rid.to_string(), score));
+        }
+        if pending.is_empty() {
             self.add_message(
                 MessageRole::System,
-                format!(
-                    "技能「{}」未能写入网关记忆服务（{}）：本次会话仍可召回，重启后将不存在。",
-                    n.name, n.reason
-                ),
+                mem_hits_text(&MemHits {
+                    query,
+                    hits: Vec::new(),
+                    total,
+                }),
             );
+            return;
         }
+        self.mem_q = Some(MemStage::Gets {
+            query,
+            total,
+            pending,
+            hits: Vec::new(),
+            deadline_ms: self.clock_ms + MEM_TIMEOUT_MS,
+        });
+    }
+
+    /// mem.get 应答收集：全部到齐后渲染；缺应答则保留在途状态。
+    fn mem_collect_gets(&mut self, st: MemStage) {
+        let MemStage::Gets {
+            query,
+            total,
+            mut pending,
+            mut hits,
+            deadline_ms,
+        } = st
+        else {
+            return;
+        };
+        let mut i = 0;
+        while i < pending.len() {
+            if let Some(reply) = self.take_query(&pending[i].0) {
+                let (_, rid, score) = pending.remove(i);
+                let text = reply
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                hits.push(MemHit {
+                    score,
+                    record_id: rid,
+                    text,
+                });
+            } else {
+                i += 1;
+            }
+        }
+        if pending.is_empty() {
+            self.add_message(
+                MessageRole::System,
+                mem_hits_text(&MemHits { query, hits, total }),
+            );
+            return;
+        }
+        if !self.pipe_alive() {
+            self.add_message(MessageRole::System, "记忆检索失败：事件管道不可用".to_string());
+            return;
+        }
+        if self.clock_ms > deadline_ms {
+            self.add_message(MessageRole::System, "记忆检索失败：检索超时".to_string());
+            return;
+        }
+        self.mem_q = Some(MemStage::Gets {
+            query,
+            total,
+            pending,
+            hits,
+            deadline_ms,
+        });
     }
 }
 
 // ── /mem 检索跟随（0.1.20 批次五）──────────────────────────────────────
 
 /// /mem 检索超时（检索 + 至多 MEM_HITS_MAX 次 mem.get 的整体预算）。
-const MEM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const MEM_TIMEOUT_MS: u64 = 8_000;
 
 /// 工具轨迹面板翻页步长（行）。
 const TRACE_PAGE: usize = 10;
 
-/// /mem 检索回包：命中列表或失败原因（原样保留）。
-pub(super) enum MemOutcome {
-    Hits(MemHits),
-    Failed(String),
+/// /mem 检索在途状态：先取命中 id（mem.search），再逐条补正文（mem.get）。
+pub(super) enum MemStage {
+    Search {
+        query: String,
+        deadline_ms: u64,
+    },
+    Gets {
+        query: String,
+        total: u64,
+        /// 未应答的 (query id, record_id, score)，保持命中顺序
+        pending: Vec<(String, String, f64)>,
+        hits: Vec<MemHit>,
+        deadline_ms: u64,
+    },
 }
 
 /// /mem 检索结果：query 原文 + 命中列表 + 检索声明的总数。
@@ -360,53 +515,15 @@ pub(super) struct MemHit {
     pub text: String,
 }
 
-/// 一次完整检索：mem.search → 命中逐条 mem.get 补正文；正文取不到留空。
-async fn mem_fetch(gw: GatewayClient, query: &str) -> MemOutcome {
-    let search = tokio::time::timeout(
-        MEM_TIMEOUT,
-        gw.rpc_call(
-            "mem.search",
-            serde_json::json!({ "query": query, "limit": MEM_HITS_MAX }),
-        ),
-    )
-    .await;
-    let v = match search {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return MemOutcome::Failed(e.to_string()),
-        Err(_) => return MemOutcome::Failed(format!("检索超时（{}s）", MEM_TIMEOUT.as_secs())),
-    };
-    let raw = v
-        .get("results")
-        .and_then(|r| r.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let total = v
-        .get("total")
-        .and_then(|t| t.as_u64())
-        .unwrap_or(raw.len() as u64);
-    let mut hits = Vec::new();
-    for h in raw.iter().take(MEM_HITS_MAX) {
-        let Some(rid) = h.get("record_id").and_then(|r| r.as_str()) else {
-            continue;
-        };
-        let score = h.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
-        let text = gw
-            .rpc_call("mem.get", serde_json::json!({ "record_id": rid }))
-            .await
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(str::to_string))
-            .unwrap_or_default();
-        hits.push(MemHit {
-            score,
-            record_id: rid.to_string(),
-            text,
-        });
-    }
-    MemOutcome::Hits(MemHits {
-        query: query.to_string(),
-        hits,
-        total,
-    })
+/// 运维命令在途状态：/daemons 多方法聚合或通用单方法调用（poll_ops 推进）。
+pub(super) enum OpsStage {
+    /// /daemons：待应答 (ns, 查询 id) + 已到结果（保持清单顺序）
+    Daemons {
+        pending: Vec<(String, String)>,
+        results: Vec<(String, Result<serde_json::Value, String>)>,
+    },
+    /// 通用单方法调用（/rpc /agents /tools /models 等）
+    Call,
 }
 
 /// 命中列表文本（对话区呈现）：总览 + 每命中「分数 · id · 正文首行」。

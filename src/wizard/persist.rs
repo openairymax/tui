@@ -88,21 +88,12 @@ pub(crate) fn write_secret(env_name: &str, value: &str) -> bool {
         lines.push(line);
     }
     let content = lines.join("\n") + "\n";
-    if write_private(&path, &content).is_ok() {
-        // 按字符后四位脱敏：字节切片遇多字节字符会 panic
-        let tail: String = value
-            .chars()
-            .rev()
-            .take(4)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
+    if std::fs::write(&path, content).is_ok() {
         log::info!(
             "wizard: API Key written to secrets.env ({}={})",
             env_name,
-            if value.chars().count() > 4 {
-                format!("sk-…{}", tail)
+            if value.len() > 4 {
+                format!("sk-…{}", &value[value.len() - 4..])
             } else {
                 "***".to_string()
             }
@@ -112,26 +103,6 @@ pub(crate) fn write_secret(env_name: &str, value: &str) -> bool {
         log::warn!("wizard: write secrets.env failed");
         false
     }
-}
-
-/// 私有文件写盘：新建即 0600，已有文件显式收紧到 0600（unix）。
-fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opt = std::fs::OpenOptions::new();
-    opt.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opt.mode(0o600);
-    }
-    let mut f = opt.open(path)?;
-    f.write_all(content.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -144,7 +115,7 @@ mod tests {
         std::fs::write(dir.join("model.yaml"), body).expect("写 model.yaml");
     }
 
-    const API_ROW: &str = "models:\n  - name: DeepSeek\n    mode: api\n    api_format: chat\n    base_url: https://api.deepseek.com\n    model_id: deepseek-flash\n    api_key_env: MODEL_1_API_KEY\ndefault_model: deepseek-flash\n";
+    const API_ROW: &str = "models:\n  - name: DeepSeek\n    mode: api\n    api_format: openai\n    base_url: https://api.deepseek.com\n    model_id: deepseek-flash\n    api_key_env: MODEL_1_API_KEY\ndefault_model: deepseek-flash\n";
 
     #[test]
     fn first_run_when_model_yaml_missing() {

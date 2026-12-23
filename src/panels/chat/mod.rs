@@ -11,7 +11,6 @@
 
 mod block;
 mod flow;
-mod link;
 mod view;
 mod welcome;
 
@@ -19,14 +18,14 @@ pub use view::ChatView;
 
 use ratatui::{
     layout::{Alignment, Rect},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
     Frame,
 };
-use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
+use crate::engine::grid;
 use crate::style;
 
 /// 渲染对话主面板。
@@ -49,7 +48,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let viewport = area.height as usize;
     // 缓存视图从 App 取出，避免 layout 的 &App 与 &mut chat_view 借用冲突
     let mut view = std::mem::take(&mut app.chat_view);
-    let frame = view.layout(app, width, viewport, false);
+    let mut frame = view.layout(app, width, viewport, false);
     app.chat_view = view;
 
     // 0.1.18 B11（V11.2/V11.3）滚动契约回写：翻页步长 = 当前视口高度，
@@ -59,11 +58,38 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     app.chat_scroll_max = frame.total.saturating_sub(viewport) as u16;
     app.follow_observe(frame.total, body_w);
 
-    // 可见行里的地址登记为可点区域（0.1.21 IS-16 / X5-11b）。先于滚动条
-    // 登记：轨道只占最右 1 列，压在正文上时必须优先响应。
-    link::register(&mut app.hits, &frame.lines, area);
+    // 链接落格（X5-11b/12a）：鼠标点击与键盘 Alt+L 共用同一份可见行事实，
+    // 不依赖捕获开关；按可见行现扫，`Span` 自带 URL 所有权，不借本帧缓冲。
+    app.link_rows = frame
+        .lines
+        .iter()
+        .enumerate()
+        .flat_map(|(row, line)| {
+            let text = line_text(line);
+            crate::engine::url::scan(&text)
+                .into_iter()
+                .map(move |span| (row as u16, span))
+        })
+        .collect();
+    // 0.1.21 X5-10b：拖选需要「屏幕上这段字是什么」的同一份事实。只在鼠标
+    // 捕获开启（拖选前提）时物化整屏纯文本，关闭捕获的用户零额外分配。
+    if app.mouse_capture {
+        app.sel_lines = frame.lines.iter().map(line_text).collect();
+        app.sel_area = Some(crate::engine::hit::Area::new(
+            area.x,
+            area.y,
+            body_w,
+            area.height,
+        ));
+        app.card_rows = std::mem::take(&mut frame.cards);
+    } else {
+        app.sel_lines.clear();
+        app.sel_area = None;
+        app.card_rows.clear();
+    }
 
     f.render_widget(Paragraph::new(Text::from(frame.lines)), area);
+    paint_selection(f, area, body_w, app);
 
     // 滚动条：内容超出视口且有对话时显示；画在预留的最右 1 列上
     // （正文布局已按 width-1 排布，不再压住正文最后一列）；窄屏隐藏
@@ -74,15 +100,6 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             width: 1,
             height: area.height,
         };
-        // 轨道登记进命中表（0.1.21 IS-16）：列/行几何与下面绘制同源，
-        // 点击与拖动按纵向比例定位，事件侧不必知道轨道在哪一列。
-        app.hits.push(
-            crate::engine::hit::Zone::Scroll {
-                total: frame.total,
-                viewport,
-            },
-            sb_area,
-        );
         let mut state = ScrollbarState::new(frame.total)
             .position(frame.from_top)
             .viewport_content_length(viewport);
@@ -99,7 +116,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     // 取自节流快照；回到未脱离态即消失。0.1.18 B11（V11.3）位置指示
     // 保留为兜底——到顶显式提示、滚动途中 `视口末行/总行`、底部安静。
     // 回放期抑制浮标，避免与主区回放骨架行重叠（§6.1 #2）。
-    if app.replay_left() == 0 {
+    if app.session_view().replay_left() == 0 {
         let follow = app.follow_badge();
         let label = if let Some(n) = follow {
             Some(if n == 0 {
@@ -124,7 +141,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 style::faint()
             };
-            let w = (UnicodeWidthStr::width(text.as_str()) as u16 + 2).min(area.width);
+            let w = (grid::width(text.as_str()) as u16 + 2).min(area.width);
             let hint = Rect {
                 x: area.right().saturating_sub(w),
                 y: area.bottom().saturating_sub(1),
@@ -161,18 +178,6 @@ pub fn render_focus(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
     ];
     block::render(&mut lines, &msg, width, true, true);
-    // 检索跳转锚点（IS-17）：滚到首个含关键词的渲染行，留两行上下文；
-    // 锚点一次消费，随后由用户手动滚动接管，不会被重新拉回。
-    if let Some(needle) = app.focus_anchor.take() {
-        let needle = needle.to_ascii_lowercase();
-        let found = lines.iter().position(|l| {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            text.to_ascii_lowercase().contains(&needle)
-        });
-        if let Some(idx) = found {
-            app.focus_scroll = idx.saturating_sub(2);
-        }
-    }
     app.focus_scroll_max = lines.len().saturating_sub(viewport);
     let first = app.focus_scroll.min(app.focus_scroll_max);
     let body: Vec<Line<'static>> = lines.into_iter().skip(first).take(viewport).collect();
@@ -195,9 +200,9 @@ pub fn render_focus(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-/// 滚动位置文案（对话区与焦点视图共用契约）：已到顶显式提示、滚动途中
-/// `末行/总行`、底部安静。
-fn focus_hint(from_top: usize, scroll_max: usize, viewport: usize) -> Option<String> {
+/// 滚动位置文案（对话区、焦点视图与全量会话视图共用契约）：已到顶显式
+/// 提示、滚动途中 `末行/总行`、底部安静。
+pub(super) fn focus_hint(from_top: usize, scroll_max: usize, viewport: usize) -> Option<String> {
     if scroll_max == 0 {
         return None;
     }
@@ -210,9 +215,66 @@ fn focus_hint(from_top: usize, scroll_max: usize, viewport: usize) -> Option<Str
     }
 }
 
+/// 一行可见文本的纯字符串（span 按序拼接，样式无关）。拖选切片只取
+/// 内容，不携带颜色/修饰。
+fn line_text(line: &Line<'_>) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        out.push_str(&span.content);
+    }
+    out
+}
+
+/// 选区高亮：把选区覆盖的格子加反显。几何与文本切片共用同一份
+/// sel_area/sel_lines；快照与本帧渲染同源，滚动刷新后选区不会漂行。
+fn paint_selection(f: &mut Frame, area: Rect, body_w: u16, app: &App) {
+    let Some((a, b)) = app.select.points() else {
+        return;
+    };
+    let Some(sel) = app.sel_area else {
+        return;
+    };
+    if sel.x != area.x || sel.y != area.y {
+        return;
+    }
+    let (start, end) = if (a.row, a.col) <= (b.row, b.col) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let last_col = body_w.saturating_sub(1);
+    let buf = f.buffer_mut();
+    for row in start.row..=end.row {
+        if row >= area.height {
+            break;
+        }
+        let from = if row == start.row { start.col } else { 0 };
+        let to = if row == end.row {
+            end.col.min(last_col)
+        } else {
+            last_col
+        };
+        for col in from..=to {
+            // ratatui 0.28 的 Buffer 以索引返回单元格，落点已在 area/body_w
+            // 范围内，无需再做 Option 兜底。
+            buf[(area.x + col, area.y + row)].modifier |= Modifier::REVERSED;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_text_concatenates_spans() {
+        let line = Line::from(vec![
+            Span::raw("hello"),
+            Span::styled(" world", Style::default()),
+        ]);
+        assert_eq!(line_text(&line), "hello world");
+        assert_eq!(line_text(&Line::raw("")), "");
+    }
 
     /// B11（0.1.18）V11.3 位置指示契约四态：内容未超出视口无滚动量（安静）、
     /// 到顶显式提示、滚动途中显示 `末行/总行`、到底安静（默认阅读位为

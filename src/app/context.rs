@@ -57,10 +57,9 @@ fn needs_anaphora_history(input: &str) -> bool {
 impl App {
     /// 构造发送给 LLM 的增强 prompt。
     ///
-    /// 结构：轮次边界声明 → 项目上下文（AGENTS.md 等价物）
+    /// 结构：轮次边界声明 + 系统判定指令 → 项目上下文（AGENTS.md 等价物）
     /// → 召回的可复用技能 → 历史记忆参考（降权）→ 用户输入。
-    /// 运行模式由服务端按用户原始输入裁决（C-15），本增强 prompt 仅承载
-    /// 模型上下文，不再要求 LLM 输出 [MODE] 控制标记。
+    /// "是否进入任务集"由 LLM 判断：回复以 [MODE:TASK]/[MODE:CHAT]/[MODE:TASK:GCCP] 开头。
     /// 对话历史已改由 messages 数组承载（build_history_messages），不再挤进
     /// prompt 文本。
     pub(super) fn build_context_prompt(&self, input: &str) -> String {
@@ -73,8 +72,11 @@ impl App {
              【轮次边界】每轮对话相互独立：历史消息与历史记忆仅供理解指代与\n\
              背景；你的回答必须直接针对最后一行\"用户输入\"。若历史主题与\n\
              当前输入不一致，以当前输入为准，禁止延续历史主题作答。\n\
-             请直接回答用户输入，保持简洁准确；不要输出 [MODE:...] 控制标记，\n\
-             也不要输出完成标记（运行模式与完成判定由服务端统一裁决复核）。\n\n",
+             请先判断本次请求意图，然后正常回答：\n\
+             - 若属于普通对话（闲聊、问答、寒暄），回复以 [MODE:CHAT] 开头；\n\
+             - 若属于需要多步执行、工具调用或复杂编排的任务集，回复以 [MODE:TASK] 开头；\n\
+             - 若属于大型/高复杂度任务集（需先确认任务事实再执行），回复以 [MODE:TASK:GCCP] 开头；\n\
+             - 完成判定由服务端判据复核承担，请不要在回复中输出完成标记。\n\n",
             now.format("%Y-%m-%d %H:%M:%S %:z")
         );
 
@@ -102,7 +104,10 @@ impl App {
         // 历史记忆参考（0.1.18 B1 降权）：召回命中不再与当前输入同权并列，
         // 显式声明"过往碎片、可能无关"，并标注归属角色与轮次——模型不得把
         // 记忆当作本轮问题作答（串轮根因之二）。
-        let hits = self.memory.recall(input, 5);
+        // D-14 会话隔离：已分配会话身份时只在当前会话内召回，避免历史
+        // 会话的记忆被当作本轮背景；全新 tab 无身份时保持全局口径。
+        let conv = self.active_conv();
+        let hits = self.memory.recall(input, 5, conv.as_deref());
         // 防自我回灌：统一过滤与当前输入相同的命中，避免"模型读到自己
         // 刚收到的输入的记忆"的回声污染（与 ConversationMemory::recall 的
         // 排除语义对齐的双保险）。
@@ -157,7 +162,7 @@ impl App {
         policy: HistoryPolicy,
     ) -> Option<serde_json::Value> {
         // 当前会话的对话轮次（User/Agent），正序；跳过系统/工具展示消息
-        let mut rounds: Vec<(u64, &str, String)> = Vec::with_capacity(16);
+        let mut rounds: Vec<(&str, String)> = Vec::with_capacity(16);
         // 末条 user 消息是 submit_input 刚写入的当前输入（增强 prompt 的
         // 原始版），构建历史时跳过它，避免与 final_content 双写。
         let skip_last_user = self
@@ -175,41 +180,38 @@ impl App {
             if skip_last_user && i == total - 1 {
                 continue;
             }
-            // 同一回合内的连续同角色（如用户连发多条）合并进上一条，保持
-            // 交替约束；跨回合一律不合并（IS-24）：上一回合的答复不得借
-            // 合并挂到下一回合的问题下，否则模型会把新问题当成旧对话延续。
-            let same_round = rounds
-                .last()
-                .is_some_and(|(t, r, _)| *t == msg.turn && *r == role);
-            if same_round {
-                if let Some((_, _, last)) = rounds.last_mut() {
+            // 连续同角色（如用户连发多条）：合并进上一条，保持交替约束
+            if rounds.last().map(|(r, _)| *r) == Some(role) {
+                if let Some((_, last)) = rounds.last_mut() {
                     last.push('\n');
                     last.push_str(&msg.content);
                 }
                 continue;
             }
-            rounds.push((msg.turn, role, msg.content.clone()));
+            rounds.push((role, msg.content.clone()));
         }
         if policy == HistoryPolicy::Gated {
-            if !needs_anaphora_history(input) {
-                return None;
-            }
-            // 只保留最近一轮（末尾两条）：指代消解通常只涉及上一轮
-            let start = rounds.len().saturating_sub(2);
+            /* 0.1.21 r49：无指代信号的普通追问（"改一下/再来一遍/换成中文"）
+             * 同样需要上一轮才能理解——旧实现直接不注入，模型只能反问，
+             * 用户侧观感即「答非所问」。这里改为**有界**注入：默认最近
+             * 一轮（2 条），命中指代/延续信号时放宽到最近三轮（6 条）；
+             * 更早轮次仍不注入，保留 B1 消除「续写旧题」的初衷。 */
+            let keep = if needs_anaphora_history(input) { 6 } else { 2 };
+            let start = rounds.len().saturating_sub(keep);
             rounds.drain(..start);
         }
         if rounds.is_empty() {
             return None;
         }
         // 边界标记包裹历史首尾
-        if let Some((_, _, first)) = rounds.first_mut() {
+        if let Some((_, first)) = rounds.first_mut() {
             *first = format!("{}{}", HIST_PREFIX, first);
         }
-        if let Some((_, _, last)) = rounds.last_mut() {
+        if let Some((_, last)) = rounds.last_mut() {
             *last = format!("{}{}", last, HIST_SUFFIX);
         }
         let mut msgs: Vec<serde_json::Value> = Vec::with_capacity(rounds.len() + 1);
-        for (_, role, content) in &rounds {
+        for (role, content) in &rounds {
             msgs.push(serde_json::json!({ "role": role, "content": content }));
         }
         msgs.push(serde_json::json!({ "role": "user", "content": final_content }));

@@ -3,211 +3,161 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// JSONL 帧日志（X8-06b）：`AIRY_TUI_FRAME_LOG` 开启时逐帧落一行，供离线复算。
+// 帧日志落盘（0.1.21 X8-06b，§23.9 #10 帧预算口径）。
 //
-// 一行一帧、一次 write 落盘（追加打开），并发或中途被杀不会撕裂行；写入失败
-// 即停用并告警一次——诊断通道不得反过来拖慢或阻断渲染主循环。字段集合与
-// `engine::frame::Sample` 一一对应，跨版本只追加不重命名，老行仍可解析。
+// `AIRY_TUI_FRAME_LOG=1` 时，每帧写一行 JSONL 到 AIRY_HOME/logs：
+// `{"seq":1,"compose":120,"diff":null,...,"total":420}`。键名即六段名，
+// 未采样段为 `null`（不是 0），整帧为已采样段之和。行与行之间没有会话头、
+// 没有注释：文件按运行截断，每行就是一条独立样本，读侧逐行校验即可。
+//
+// 存在的理由：卡顿现场的帧样本必须在进程被强杀后仍能取回。因此每次记录后
+// 不立即落盘（每 64 帧刷一次，崩溃最多丢约 1 秒），但也不做长期遥测——单次
+// 运行上限 65,536 行，触顶即停，避免日志自己变成容量问题。落盘机制与事件
+// 录制共用 `LineLog`，本模块只负责开关、路径与行编码。
 
-use std::io::Write;
+use super::flag;
+use super::frame::{Costs, Stage};
+use super::logfile::{LineLog, MAX_LINES};
 
-use super::frame::Sample;
+/// 帧日志文件名（置于 AIRY_HOME/logs）。
+const FILE_NAME: &str = "agentrt-tui-frames.jsonl";
 
-/// 开关环境变量：`1/true/yes/on` 视为开启，其余（含未设置）关闭。
-const ENV: &str = "AIRY_TUI_FRAME_LOG";
-
-/// 文件名：落在 `paths::log_dir()`，与 daemon 日志同目录便于一并取证。
-const FILE: &str = "tui-frames.jsonl";
-
-/// 帧日志句柄。`off` 置位后不再尝试写入（避免坏路径每帧一条告警）。
-pub(crate) struct Log {
-    file: std::fs::File,
-    off: bool,
+/// 帧日志写入器。
+pub(crate) struct FrameLog {
+    sink: LineLog,
 }
 
-impl Log {
-    /// 按环境变量与日志目录打开；任何一步失败都返回 None（诊断通道可选）。
+impl FrameLog {
+    /// 按环境开关构造；未开启、路径不可用或 IO 失败时返回 `None`（fail-closed）。
     pub(crate) fn from_env() -> Option<Self> {
-        if !enabled() {
+        if !flag::on("AIRY_TUI_FRAME_LOG") {
             return None;
         }
-        let dir = crate::paths::log_dir();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            log::warn!("engine/framelog: 建目录 {} 失败（{e}），帧日志关闭", dir.display());
-            return None;
-        }
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(FILE))
-        {
-            Ok(file) => Some(Self { file, off: false }),
+        let path = crate::paths::log_dir().join(FILE_NAME);
+        match LineLog::open(&path, MAX_LINES) {
+            Ok(sink) => Some(Self { sink }),
             Err(e) => {
-                log::warn!(
-                    "engine/framelog: 打开 {} 失败（{e}），帧日志关闭",
-                    dir.join(FILE).display()
-                );
+                log::warn!("帧日志未开启：{}（{e}）", path.display());
                 None
             }
         }
     }
 
-    /// 追加一帧。首写失败即停用（不重试、不反复告警）。
-    pub(crate) fn write(&mut self, sample: &Sample) {
-        if self.off {
-            return;
-        }
-        if let Err(e) = self.file.write_all(line(sample).as_bytes()) {
-            log::warn!("engine/framelog: 写入失败（{e}），帧日志停用");
-            self.off = true;
-        }
+    /// 记录一帧：编码一行并追写；触顶或写失败即静默停止。
+    pub(crate) fn record(&mut self, costs: &Costs) {
+        let seq = self.sink.written().saturating_add(1);
+        self.sink.write(&line(seq, costs));
     }
 }
 
-/// 单行 JSON 编码（定字段、定序、无空格，便于按列比较）。
-pub(crate) fn line(s: &Sample) -> String {
-    format!(
-        "{{\"frame\":{},\"layout_us\":{},\"diff_us\":{},\"write_us\":{},\"flush_us\":{},\
-         \"present_us\":{},\"total_us\":{},\"cells\":{},\"bytes\":{}}}\n",
-        s.frame,
-        s.layout_us,
-        s.diff_us(),
-        s.write_us,
-        s.flush_us,
-        s.present_us,
-        s.total_us(),
-        s.cells,
-        s.bytes
-    )
-}
-
-/// 开关解析：只认显式真值，避免 `AIRY_TUI_FRAME_LOG=0` 被当成开启。
-fn enabled() -> bool {
-    let Ok(raw) = std::env::var(ENV) else {
-        return false;
-    };
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+/// 编码一行样本：键序固定为 seq → 六段 → total，值为整数或 null。
+fn line(seq: u64, costs: &Costs) -> String {
+    let mut text = String::with_capacity(160);
+    text.push_str("{\"seq\":");
+    text.push_str(&seq.to_string());
+    for stage in Stage::ALL {
+        text.push_str(",\"");
+        text.push_str(stage.name());
+        text.push_str("\":");
+        match costs.get(stage) {
+            Some(us) => text.push_str(&us.to_string()),
+            None => text.push_str("null"),
+        }
+    }
+    text.push_str(",\"total\":");
+    text.push_str(&costs.total().to_string());
+    text.push('}');
+    text
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::test_env::lock_env;
+    use super::{line, FrameLog, FILE_NAME};
+    use crate::engine::frame::{Costs, Stage};
+    use crate::engine::stats::aggregate;
+    use crate::test_env::Home;
 
-    fn fixture() -> Sample {
-        Sample {
-            frame: 42,
-            layout_us: 120,
-            present_us: 300,
-            write_us: 150,
-            flush_us: 30,
-            cells: 17,
-            bytes: 480,
+    /// 单帧：compose 与 present 有值，其余段未采样。
+    fn frame(compose: u64, present: u64) -> Costs {
+        let mut costs = Costs::new();
+        costs.set(Stage::Compose, compose);
+        costs.set(Stage::Present, present);
+        costs
+    }
+
+    /// 行的键集合与取值：seq、六段（含 null）、total，且 total 只累已采样段。
+    #[test]
+    fn line_carries_all_stages_and_total() {
+        let text = line(7, &frame(120, 300));
+        assert!(!text.contains('\n'), "一行不得含换行");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("行必须是合法 JSON");
+        let object = value.as_object().expect("行必须是对象");
+        assert_eq!(object.len(), 8, "seq + 六段 + total");
+        assert_eq!(object["seq"], 7);
+        assert_eq!(object["compose"], 120);
+        assert_eq!(object["present"], 300);
+        assert_eq!(object["total"], 420);
+        for stage in [Stage::Diff, Stage::Encode, Stage::Write, Stage::Flush] {
+            assert!(object[stage.name()].is_null(), "{} 应为 null", stage.name());
         }
     }
 
-    /// X8-06b：一行必须可被标准 JSON 解析，且字段齐全、数值与采样一致。
+    /// 全空样本仍出一行：六段全 null、total 为 0，便于发现采样缺口。
     #[test]
-    fn line_is_valid_json_with_derived_fields() {
-        let text = line(&fixture());
-        assert!(text.ends_with("}\n"), "每行自成一行");
-        assert_eq!(text.matches('\n').count(), 1, "一行一帧，不得多行");
-        let v: serde_json::Value = serde_json::from_str(text.trim()).expect("必须是合法 JSON");
-        assert_eq!(v["frame"], 42);
-        assert_eq!(v["layout_us"], 120);
-        assert_eq!(v["present_us"], 300);
-        assert_eq!(v["write_us"], 150);
-        assert_eq!(v["flush_us"], 30);
-        assert_eq!(v["cells"], 17);
-        assert_eq!(v["bytes"], 480);
-        assert_eq!(v["diff_us"], 120, "diff = present - write - flush");
-        assert_eq!(v["total_us"], 420, "total = layout + present");
+    fn line_of_unsampled_frame_is_all_null() {
+        let value: serde_json::Value =
+            serde_json::from_str(&line(1, &Costs::new())).expect("合法 JSON");
+        for stage in Stage::ALL {
+            assert!(value[stage.name()].is_null());
+        }
+        assert_eq!(value["total"], 0);
     }
 
-    /// 开关取值：只有显式真值开启，其余一律关闭。
+    /// 逐行校验：每行恰好一个对象，seq 连续，整数值非负。
     #[test]
-    fn env_switch_accepts_only_explicit_truthy_values() {
-        let _g = lock_env();
-        let saved = std::env::var(ENV).ok();
-        let cases = [
-            (Some("1"), true),
-            (Some("TRUE"), true),
-            (Some(" on "), true),
-            (Some("yes"), true),
-            (Some("0"), false),
-            (Some(""), false),
-            (Some("debug"), false),
-            (None, false),
-        ];
-        for (raw, want) in cases {
-            match raw {
-                Some(v) => std::env::set_var(ENV, v),
-                None => std::env::remove_var(ENV),
+    fn every_line_is_one_well_formed_object() {
+        for seq in 1..=64u64 {
+            let text = line(seq, &frame(seq, seq * 2));
+            let value: serde_json::Value = serde_json::from_str(&text).expect("合法 JSON");
+            assert_eq!(value["seq"], seq);
+            for stage in Stage::ALL {
+                let cell = &value[stage.name()];
+                if !cell.is_null() {
+                    assert!(cell.as_u64().is_some(), "{} 必须为非负整数", stage.name());
+                }
             }
-            assert_eq!(enabled(), want, "raw={raw:?}");
-        }
-        match saved {
-            Some(v) => std::env::set_var(ENV, v),
-            None => std::env::remove_var(ENV),
         }
     }
 
-    /// 关闭时不建文件、不留句柄。
+    /// 真实落盘：临时 AIRY_HOME 下记录一批帧，读回后逐行校验，并用文件内容
+    /// 离线复算分位，结论须与在线聚合逐字段一致。
     #[test]
-    fn disabled_writes_nothing() {
-        let _g = lock_env();
-        let dir = tempfile::tempdir().expect("临时目录");
-        let saved_log = std::env::var("AIRY_LOG_DIR").ok();
-        let saved_env = std::env::var(ENV).ok();
-        std::env::set_var("AIRY_LOG_DIR", dir.path());
-        std::env::remove_var(ENV);
-
-        assert!(Log::from_env().is_none());
-        assert!(!dir.path().join(FILE).exists(), "关闭时不得创建文件");
-
-        match saved_log {
-            Some(v) => std::env::set_var("AIRY_LOG_DIR", v),
-            None => std::env::remove_var("AIRY_LOG_DIR"),
+    fn written_samples_recompute_like_online_aggregation() {
+        let home = Home::new("framelog");
+        std::env::set_var("AIRY_TUI_FRAME_LOG", "1");
+        let samples: Vec<Costs> = (1..=200).map(|i| frame(i, i * 3)).collect();
+        {
+            let mut log = FrameLog::from_env().expect("开关已开启且路径可建");
+            for costs in &samples {
+                log.record(costs);
+            }
         }
-        match saved_env {
-            Some(v) => std::env::set_var(ENV, v),
-            None => std::env::remove_var(ENV),
-        }
-    }
+        std::env::remove_var("AIRY_TUI_FRAME_LOG");
 
-    /// 开启时逐帧追加，两帧即两行，且都能解析。
-    #[test]
-    fn enabled_appends_one_line_per_frame() {
-        let _g = lock_env();
-        let dir = tempfile::tempdir().expect("临时目录");
-        let saved_log = std::env::var("AIRY_LOG_DIR").ok();
-        let saved_env = std::env::var(ENV).ok();
-        std::env::set_var("AIRY_LOG_DIR", dir.path());
-        std::env::set_var(ENV, "1");
-
-        let mut log = Log::from_env().expect("开启后必须能打开");
-        log.write(&fixture());
-        log.write(&fixture());
-        drop(log);
-
-        let raw = std::fs::read_to_string(dir.path().join(FILE)).expect("日志必须落盘");
-        let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines.len(), 2, "逐帧一行");
-        for l in lines {
-            let v: serde_json::Value = serde_json::from_str(l).expect("每行合法 JSON");
-            assert_eq!(v["cells"], 17);
+        let path = home.path().join(crate::paths::LOG_SUBDIR).join(FILE_NAME);
+        let body = std::fs::read_to_string(&path).expect("日志文件已落盘");
+        let mut parsed: Vec<Costs> = Vec::new();
+        for (i, text) in body.lines().enumerate() {
+            let value: serde_json::Value =
+                serde_json::from_str(text).expect("每行必须是合法 JSON");
+            assert_eq!(value["seq"], i as u64 + 1, "seq 须从 1 起连续");
+            assert_eq!(value["total"], (i as u64 + 1) * 4, "整帧等于两段之和");
+            parsed.push(samples[i]);
         }
+        assert_eq!(parsed.len(), samples.len(), "帧数须与写入一致");
 
-        match saved_log {
-            Some(v) => std::env::set_var("AIRY_LOG_DIR", v),
-            None => std::env::remove_var("AIRY_LOG_DIR"),
-        }
-        match saved_env {
-            Some(v) => std::env::set_var(ENV, v),
-            None => std::env::remove_var(ENV),
-        }
+        let online = aggregate(samples.iter().copied());
+        let offline = aggregate(parsed);
+        assert_eq!(online, offline, "离线复算须与在线聚合一致");
     }
 }

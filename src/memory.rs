@@ -6,14 +6,14 @@
 // 对话记忆模块。
 //
 // 设计原则（50 工程标准 E-3 资源确定性 / A-1 极简主义；0.1.16 架构改造，
-// 用户决策 2026-09-13「CLI 是核心，TUI 是可选的增强」）：
+// 用户决策 2026-09-13「CLI 是核心，TUI 是可选的增强」；0.1.21 X1-28a）：
 //   - TUI 不持有任何独立记忆存储。唯一权威后端是网关记忆服务 mem_d，
 //     经 gateway `mem.*` RPC 访问——与 CLI（cli_chat_memory.c）同一后端、
 //     同一存储、同一 schema，二者共享同一记忆库。TUI 只是渲染层。
-//   - 进程内 GatewayMemory.mirror 仅作渲染/召回的**同步读缓存**：启动时经
-//     `mem.recent` 水合，打开记忆面板时再水合一次。写入面在 run 侧
-//     （agent_d 按会话落库）与 CLI 侧，TUI 不再持有任何写入路径。
-//     网关不可达时降级为纯内存（volatile），不落任何本地文件。
+//   - 记忆写入归运行侧机制（CLI / daemon），TUI 侧**只读**：本模块不提供
+//     任何写入口（无 `mem.write`，无 push/save 接口）。进程内 mirror 仅作
+//     渲染/召回的同步读缓存，启动与面板打开时经 `mem.recent` 水合；网关
+//     不可达时降级为纯内存（volatile），不落任何本地文件。
 //   - 平台级长期记忆（分层、遗忘衰减、语义检索等）一律由 mem_d 提供；TUI
 //     绝不经 FFI 直连 daemon 或运行时库（0.1.15 铁律 / T-09）。
 //
@@ -28,14 +28,12 @@ use std::sync::{Arc, Mutex};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::client::GatewayClient;
-
 /// 镜像保留上限（渲染/召回窗口；网关侧容量由 mem_d 自行管理）。
-const MAX_RECORDS: usize = 2000;
-
-/// 启动/面板打开时的水合条数（mem.recent 上限：mem_handlers clamp 0..1000）。
-/// 会话历史还原（D-14）按同一窗口读取。
-pub(crate) const HYDRATE_LIMIT: usize = 1000;
+///
+/// 0.1.21 P1-3：水合改为按会话分段后，窗口不再是「全局 1000 条」，最坏
+/// 情形是 TABS_MAX(9) × 每会话 1000 条 + 全局窗口。上限按此留余量，
+/// 否则旧会话刚水合就被新会话挤出，等于没修。
+const MAX_RECORDS: usize = 10_000;
 
 /// 单条记忆记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +46,7 @@ pub struct MemoryRecord {
     /// 存于网关记录的 metadata.reasoning 字段。
     #[serde(default)]
     pub reasoning: Option<String>,
-    /// D-14：所属会话标识（写入侧 metadata.conv）。CLI 旧记录无此字段。
+    /// D-14：所属会话标识（网关记录 metadata.conv）。CLI 旧记录无此字段。
     #[serde(default)]
     pub conv: Option<String>,
 }
@@ -59,45 +57,83 @@ pub struct MemoryHit {
     pub content: String,
     pub role: String,
     pub score: f32,
-    /// 0.1.18 B1：归属轮次（写入侧 tags 内 "turn:N" 标注；旧记录无标注
-    /// 为 None）。上下文注入时标注归属，为"按轮检索"铺路。
+    /// 0.1.18 B1：归属轮次（记录 tags 内 "turn:N" 标注，由运行侧写入；
+    /// 旧记录无标注为 None）。上下文注入时标注归属，为"按轮检索"铺路。
     pub turn: Option<u64>,
+}
+
+/// 一次水合查询的传输事实（§33.2 #4）。
+///
+/// 只有查询层同时知道通道、帧标识与发起时刻，故由它填好随结果一起交给
+/// 镜像；镜像侧只把三件事写进同一条日志，不解释通道语义。多通道并存时
+/// 各通道填自己的标签，离线与拒绝由查询层分别记录，日志因此可区分
+/// 「成功落地 / 后端拒绝 / 通道已断」三种结局。
+pub struct HydrateLog<'a> {
+    /// 承载本次查询的通道（当前仅事件管道）。
+    pub channel: &'a str,
+    /// 查询帧标识（应答按此配对）。
+    pub id: &'a str,
+    /// 会话范围；None 为全局窗口。
+    pub conv: Option<&'a str>,
+    /// 从下发到应答落地的毫秒数。
+    pub elapsed_ms: u128,
 }
 
 /// 对话记忆后端 trait（E-4 跨平台一致性：Linux/macOS/Windows 路径统一）。
 ///
-/// 只读契约：写入由 run 侧（agent_d 逐轮落库）与 CLI 侧承担，渲染层不提供
-/// 任何写入入口——避免同一轮对话经两条写路径重复入库。
+/// 只读契约（0.1.21 X1-28a）：TUI 不写记忆，trait 不设任何写方法；记忆
+/// 由运行侧机制（CLI / daemon）写入 mem_d，TUI 只做水合、召回与渲染。
 pub trait ConversationMemory: Send + Sync {
-    /// 召回与 query 相关、且 time_before 之前的记忆
-    fn recall(&self, query: &str, limit: usize) -> Vec<MemoryHit>;
+    /// 召回与 query 相关的记忆（按相关度截断）。
+    ///
+    /// `conv` 非空时只在同一会话内召回（D-14 会话隔离）；为空表示跨会话
+    /// 召回（调用方无稳定会话身份时的兼容路径）。
+    fn recall(&self, query: &str, limit: usize, conv: Option<&str>) -> Vec<MemoryHit>;
     /// 最近 N 条对话（按时间倒序）
     fn recent(&self, n: usize) -> Vec<MemoryRecord>;
     /// 记忆条数
     fn len(&self) -> usize;
-    /// 从权威后端重新水合镜像（网关可用时）。默认后端为纯内存，no-op。
-    fn refresh(&self) {}
+    /// 水合接口：把 `mem.recent` 的查询结果落地到镜像（App 经事件管道
+    /// 下发 query 帧后调用）。解析失败或离线时保持现状并置就绪——历史
+    /// 还原闸门不因后端不可用而永挂。`at` 为本次查询的传输事实，只用于
+    /// 日志归因（见 [`HydrateLog`]）。
+    fn ingest_recent(&self, _result: &serde_json::Value, _at: &HydrateLog) {}
+    /// 按会话范围水合（P1-3）：`at.conv` 为 Some 时只替换该会话的记忆段，
+    /// None 表示全局窗口（补齐无会话归属的记录）。默认实现退化为整表水合。
+    fn ingest_recent_scope(&self, result: &serde_json::Value, at: &HydrateLog) {
+        self.ingest_recent(result, at);
+    }
+    /// 分页水合（X8-01~03）：`replace` 为真表示该会话的首页（最新窗口，
+    /// 整段替换该 conv 的镜像段）；为假表示更早的一页，按记录身份去重
+    /// 追加。默认实现退化为按会话范围水合（忽略分页语义）。
+    fn ingest_recent_page(&self, result: &serde_json::Value, at: &HydrateLog, replace: bool) {
+        let _ = replace;
+        self.ingest_recent_scope(result, at);
+    }
+    /// 单会话历史（旧→新）：滚到顶时按锚点前插更早记录。
+    fn records_of(&self, _conv: &str) -> Vec<MemoryRecord> {
+        Vec::new()
+    }
     /// 水合就绪闸门（D-14）：镜像已从权威后端加载完成。纯内存后端恒就绪。
     fn is_ready(&self) -> bool {
         true
     }
-    /// 单测种子（仅测试构建）：把一条历史记录放进读缓存，验证读取面。
-    #[cfg(test)]
-    fn seed(&mut self, role: &str, content: &str, tags: &str, conv: Option<&str>);
     /// 2.2.2.1：当前记忆后端名（TUI 展示用）。
     fn backend_name(&self) -> &'static str {
         "gateway"
     }
+    /// 单测夹具：向镜像注入记录（生产无写入口，读取行为仍需可测）。
+    #[cfg(test)]
+    fn seed(&mut self, role: &str, content: &str, tags: &str, conv: Option<&str>);
 }
 
-/// 网关记忆后端（TUI 唯一后端）。
+/// 记忆镜像后端（TUI 唯一后端）。
 ///
-/// 权威存储为网关记忆服务 mem_d（`mem.*` RPC，与 CLI 同一后端）；
-/// 本结构持有的 mirror 是渲染/召回的同步读缓存：启动水合 + 面板打开时
-/// 再水合。无 tokio 运行时（单测）时降级为纯内存 volatile。
-pub struct GatewayMemory {
-    /// 网关客户端（refresh 用水合；None = volatile 降级）
-    client: Option<GatewayClient>,
+/// 权威存储为网关记忆服务 mem_d（`mem.*`，与 CLI 同一后端）；本结构持有的
+/// mirror 是渲染/召回的同步读缓存：启动与面板打开时由 App 下发查询水合。
+/// 单测/离线可用 `volatile`（纯内存、不落盘）。写入不在本结构职责内
+/// （0.1.21 X1-28a：TUI 只读）。
+pub struct MirrorMemory {
     /// 同步读缓存（旧→新有序，recent 时反向取）
     mirror: Arc<Mutex<Vec<MemoryRecord>>>,
     /// 水合完成标志（会话历史还原的就绪闸门，D-14）
@@ -106,34 +142,23 @@ pub struct GatewayMemory {
     backend: &'static str,
 }
 
-impl GatewayMemory {
-    /// 构造网关记忆后端。
+impl MirrorMemory {
+    /// 构造记忆镜像后端。
     ///
-    /// 需处于 tokio 运行时内（`run_tui` 的 App::new）；同步上下文（单测）
-    /// 无运行时，自动降级为纯内存镜像（volatile，不触网、不落盘）。
-    pub fn new(client: GatewayClient) -> Self {
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(h) => h,
-            Err(_) => {
-                log::warn!("memory: 无 tokio 运行时，记忆降级为纯内存镜像（volatile）");
-                return Self::volatile();
-            }
-        };
-        let mirror: Arc<Mutex<Vec<MemoryRecord>>> = Arc::new(Mutex::new(Vec::new()));
-        let ready = Arc::new(AtomicBool::new(false));
-        handle.spawn(hydrate(client.clone(), mirror.clone(), ready.clone()));
+    /// 传输不在此处：水合查询由 App 经事件管道（query 帧）下发，结果经
+    /// `ingest_recent` 落地。单测等同步上下文使用 volatile。
+    pub fn new() -> Self {
         Self {
-            client: Some(client),
-            mirror,
-            ready,
+            mirror: Arc::new(Mutex::new(Vec::new())),
+            ready: Arc::new(AtomicBool::new(false)),
             backend: "gateway",
         }
     }
 
     /// 纯内存镜像后端（离线/单测）：不触网、不落盘。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn volatile() -> Self {
         Self {
-            client: None,
             mirror: Arc::new(Mutex::new(Vec::new())),
             ready: Arc::new(AtomicBool::new(true)),
             backend: "volatile",
@@ -141,41 +166,76 @@ impl GatewayMemory {
     }
 }
 
-impl ConversationMemory for GatewayMemory {
-    /// 单测种子：把一条历史记录放进镜像，验证读取/召回/还原面。
-    #[cfg(test)]
-    fn seed(&mut self, role: &str, content: &str, tags: &str, conv: Option<&str>) {
-        let rec = MemoryRecord {
-            role: role.to_string(),
-            content: content.to_string(),
-            timestamp: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
-            tags: tags.to_string(),
-            reasoning: None,
-            conv: conv.map(str::to_string),
-        };
-        let mut guard = self.mirror.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(rec);
-        if guard.len() > MAX_RECORDS {
-            let drain = guard.len() - MAX_RECORDS;
-            guard.drain(..drain);
+/// 是否为 CJK 表意/假名区段（中文整句按二元组切分的判据）。
+fn is_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF
+    )
+}
+
+/// 查询分词：ASCII 词按分隔符切（≥2 字符），CJK 连续段取相邻二元组
+/// （单字段保留单字）。与 mem_d `engine/vector.c` 的 `vec_han_step` 同口径；
+/// 旧实现把中文整句当一个 token，跨记录的局部词永远无法命中。
+fn query_tokens(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut han: Vec<char> = Vec::new();
+
+    fn flush_word(word: &mut String, out: &mut Vec<String>) {
+        if word.chars().count() >= 2 {
+            out.push(word.to_lowercase());
         }
+        word.clear();
     }
 
-    fn recall(&self, query: &str, limit: usize) -> Vec<MemoryHit> {
-        let tokens: Vec<&str> = query
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
-            .filter(|t| t.len() >= 2)
-            .collect();
-        // 防自我回灌（2026-08-26，与 CLI cli_chat_memory.c 同语义）：当前输入
-        // 由 run 侧落库后，query 又是这条输入本身，直接命中率最高。把该记录
-        // 注入上下文会形成"模型读到自己刚收到的输入的记忆"的回声，污染当前
-        // 问题的理解。跳过与 query 相同/带「用户: 」前缀的记录。
+    fn flush_han(han: &mut Vec<char>, out: &mut Vec<String>) {
+        if han.len() == 1 {
+            out.push(han[0].to_string());
+        } else {
+            for w in han.windows(2) {
+                out.push(w.iter().collect());
+            }
+        }
+        han.clear();
+    }
+
+    for c in query.chars() {
+        if is_han(c) {
+            flush_word(&mut word, &mut out);
+            han.push(c);
+        } else if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
+            flush_han(&mut han, &mut out);
+            word.push(c);
+        } else {
+            flush_word(&mut word, &mut out);
+            flush_han(&mut han, &mut out);
+        }
+    }
+    flush_word(&mut word, &mut out);
+    flush_han(&mut han, &mut out);
+    out
+}
+
+impl ConversationMemory for MirrorMemory {
+    fn recall(&self, query: &str, limit: usize, conv: Option<&str>) -> Vec<MemoryHit> {
+        let tokens = query_tokens(query);
+        // 防自我回灌（2026-08-26，与 CLI cli_chat_memory.c 同语义）：运行侧
+        // 把当前输入记为 user 记录，query 又是这条输入本身，命中率最高。把该
+        // 记录注入上下文会形成"模型读到自己刚收到的输入的记忆"的回声，污染
+        // 当前问题的理解。跳过与 query 相同/带「用户: 」前缀的记录。
         let q = query.trim();
         let now = chrono::Utc::now().timestamp();
         let guard = self.mirror.lock().unwrap_or_else(|e| e.into_inner());
         let mut hits: Vec<MemoryHit> = guard
             .iter()
             .filter(|r| r.role != "system") // 系统提示不召回
+            // D-14 会话隔离：给定 conv 时只召回同一会话的记录，避免历史
+            // 会话的记忆被当作本轮背景注入（跨会话串台）。
+            .filter(|r| match conv {
+                Some(c) => r.conv.as_deref() == Some(c),
+                None => true,
+            })
             .filter(|r| {
                 let c = r.content.trim();
                 if c.eq_ignore_ascii_case(q) {
@@ -190,22 +250,23 @@ impl ConversationMemory for GatewayMemory {
                 true
             })
             .filter_map(|r| {
+                // 逐记录只做一次归一化，避免每个 token 重复分配小写副本。
+                let content = r.content.to_lowercase();
+                let tags = r.tags.to_lowercase();
+                let reasoning = r.reasoning.as_ref().map(|s| s.to_lowercase());
                 let mut score = 0.0f32;
                 for t in &tokens {
-                    let lt = t.to_lowercase();
-                    if r.content.to_lowercase().contains(&lt) {
+                    if content.contains(t.as_str()) {
                         score += 1.0;
                     }
-                    if r.tags.to_lowercase().contains(&lt) {
+                    if tags.contains(t.as_str()) {
                         score += 0.5;
                     }
                     /* 缺口 #8 修复：思考链（reasoning）参与召回打分——此前
                      * 只匹配 content/tags，思考链"只存档不可用"。权重低于
                      * content（思考链是内部推导，非直接事实表述）。 */
-                    if let Some(rz) = r.reasoning.as_ref() {
-                        if rz.to_lowercase().contains(&lt) {
-                            score += 0.3;
-                        }
+                    if reasoning.as_ref().is_some_and(|rz| rz.contains(t.as_str())) {
+                        score += 0.3;
                     }
                 }
                 if score <= 0.0 {
@@ -246,17 +307,39 @@ impl ConversationMemory for GatewayMemory {
         self.mirror.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    fn refresh(&self) {
-        let (Some(client), Ok(handle)) =
-            (self.client.as_ref(), tokio::runtime::Handle::try_current())
-        else {
+    fn ingest_recent(&self, result: &serde_json::Value, at: &HydrateLog) {
+        if self.backend == "volatile" {
             return;
-        };
-        handle.spawn(hydrate(
-            client.clone(),
-            self.mirror.clone(),
-            self.ready.clone(),
-        ));
+        }
+        apply_recent(&self.mirror, &self.ready, result, at);
+    }
+
+    /// P1-3：按会话段水合。刻意不置就绪闸门——一轮水合由多条 query 串成，
+    /// App 在队列排空后再以 `ingest_recent(Null)` 收口置就绪，避免历史还原
+    /// 在只水合了部分会话时提前触发、把其余 tab 判成「无历史」。
+    fn ingest_recent_scope(&self, result: &serde_json::Value, at: &HydrateLog) {
+        if self.backend == "volatile" {
+            return;
+        }
+        apply_recent_page(&self.mirror, result, at, true);
+    }
+
+    /// X8-01~03：首页替换该会话段，后续页按记录身份去重追加。分页必须
+    /// 走追加路径——整段替换会让刚取到的更早页把较新页挤掉。
+    fn ingest_recent_page(&self, result: &serde_json::Value, at: &HydrateLog, replace: bool) {
+        if self.backend == "volatile" {
+            return;
+        }
+        apply_recent_page(&self.mirror, result, at, replace);
+    }
+
+    fn records_of(&self, conv: &str) -> Vec<MemoryRecord> {
+        let guard = self.mirror.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|r| r.conv.as_deref() == Some(conv))
+            .cloned()
+            .collect()
     }
 
     fn is_ready(&self) -> bool {
@@ -266,29 +349,111 @@ impl ConversationMemory for GatewayMemory {
     fn backend_name(&self) -> &'static str {
         self.backend
     }
+
+    #[cfg(test)]
+    fn seed(&mut self, role: &str, content: &str, tags: &str, conv: Option<&str>) {
+        let rec = MemoryRecord {
+            role: role.to_string(),
+            content: content.to_string(),
+            timestamp: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            tags: tags.to_string(),
+            reasoning: None,
+            conv: conv.map(str::to_string),
+        };
+        let mut guard = self.mirror.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(rec);
+        if guard.len() > MAX_RECORDS {
+            let drain = guard.len() - MAX_RECORDS;
+            guard.drain(..drain);
+        }
+    }
 }
 
-/// 从网关记忆服务水合镜像：`mem.recent` 取最近 HYDRATE_LIMIT 条，按
-/// created_at 升序重建镜像（旧→新）。失败时保持镜像现状（离线可用）；
-/// 无论成败都置就绪标志——历史还原闸门不能因网关不可用而永挂。
-async fn hydrate(
-    client: GatewayClient,
-    mirror: Arc<Mutex<Vec<MemoryRecord>>>,
-    ready: Arc<AtomicBool>,
+/// 把 `mem.recent` 的查询结果落地到镜像（按 created_at 升序重建，旧→新）。
+///
+/// 同步、无 IO：查询由 App 经事件管道下发，本函数只解析。失败（无
+/// records / 离线空结果）时保持镜像现状，并一律置就绪——历史还原闸门
+/// 不能因网关不可用而永挂。
+/// 水合落地日志的唯一格式点（§33.2 #4）：通道、帧标识、会话、条数、耗时
+/// 同处一行，便于把「慢」与「空」分开归因。空结果（`Value::Null`）不记
+/// 日志——那是 App 排空队列后的收口调用，不对应一次真实查询。
+fn log_hydrate(at: &HydrateLog, n: usize) {
+    log::info!(
+        "memory: hydrate channel={} id={} conv={:?} records={} elapsed_ms={} result=ok",
+        at.channel,
+        at.id,
+        at.conv,
+        n,
+        at.elapsed_ms
+    );
+}
+
+fn apply_recent(
+    mirror: &Mutex<Vec<MemoryRecord>>,
+    ready: &AtomicBool,
+    result: &serde_json::Value,
+    at: &HydrateLog,
 ) {
-    let params = serde_json::json!({ "limit": HYDRATE_LIMIT });
-    let result = match client.rpc_call("mem.recent", params).await {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("memory: mem.recent 水合失败（离线，镜像保持现状）: {}", e);
-            ready.store(true, Ordering::Relaxed);
-            return;
-        }
-    };
-    let Some(items) = result.get("records").and_then(|v| v.as_array()) else {
-        ready.store(true, Ordering::Relaxed);
+    ready.store(true, Ordering::Relaxed);
+    let parsed = parse_recent(result);
+    let n = parsed.as_ref().map_or(0, |l| l.len());
+    if let Some(list) = parsed {
+        let mut guard = mirror.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = list;
+    }
+    if !result.is_null() {
+        log_hydrate(at, n);
+    }
+}
+
+/// P1-3：分会话水合——`conv` 为 Some 时只替换该会话的记忆段，其余会话
+/// 保持原样；`conv` 为 None 是全局窗口，只按记录身份去重追加（补齐无会话
+/// 归属的记录），不冲掉已按会话水合的段。
+///
+/// X8-01~03：`replace` 区分首页与更早页。首页（最新窗口）替换该段；
+/// 更早页只追加——分页拿到的记录彼此不重叠，替换会把新页挤掉。无论哪种
+/// 情况都按记录身份（时间戳+角色+正文+会话）去重，删除导致的下标前移
+/// 最多重复一段，重复在此吸收。
+fn apply_recent_page(
+    mirror: &Mutex<Vec<MemoryRecord>>,
+    result: &serde_json::Value,
+    at: &HydrateLog,
+    replace: bool,
+) {
+    let Some(list) = parse_recent(result) else {
         return;
     };
+    let n = list.len();
+    let mut guard = mirror.lock().unwrap_or_else(|e| e.into_inner());
+    if let (true, Some(c)) = (replace, at.conv) {
+        guard.retain(|r| r.conv.as_deref() != Some(c));
+    }
+    for r in list {
+        if guard.iter().any(|e| same_record(e, &r)) {
+            continue;
+        }
+        guard.push(r);
+    }
+    guard.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    if guard.len() > MAX_RECORDS {
+        let drain = guard.len() - MAX_RECORDS;
+        guard.drain(..drain);
+    }
+    drop(guard);
+    if !result.is_null() {
+        log_hydrate(at, n);
+    }
+}
+
+/// 记录身份：同一后端记录会出现在多条水合窗口里，据此去重。
+fn same_record(a: &MemoryRecord, b: &MemoryRecord) -> bool {
+    a.timestamp == b.timestamp && a.role == b.role && a.content == b.content && a.conv == b.conv
+}
+
+/// 解析 `mem.recent` 结果（按 created 升序，超窗截断）。无 records 字段
+/// 返回 None（保持镜像现状）。
+fn parse_recent(result: &serde_json::Value) -> Option<Vec<MemoryRecord>> {
+    let items = result.get("records").and_then(|v| v.as_array())?;
     let mut recs: Vec<(i64, MemoryRecord)> = Vec::with_capacity(items.len());
     for it in items {
         let data = it.get("data").and_then(|v| v.as_str()).unwrap_or("");
@@ -315,7 +480,8 @@ async fn hydrate(
                 },
             )),
             None => {
-                for r in split_cli_turn(created, data, &tags) {
+                let conv = md_str(&md, "conv");
+                for r in split_cli_turn(created, data, &tags, conv.as_deref()) {
                     recs.push((created, r));
                 }
             }
@@ -327,11 +493,7 @@ async fn hydrate(
         let drain = list.len() - MAX_RECORDS;
         list.drain(..drain);
     }
-    let n = list.len();
-    let mut guard = mirror.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = list;
-    ready.store(true, Ordering::Relaxed);
-    log::info!("memory: 自网关水合 {} 条记忆（mem.recent）", n);
+    Some(list)
 }
 
 /// 还原 CLI 写入的组合轮记录为 user/assistant 两条。
@@ -339,9 +501,9 @@ async fn hydrate(
 /// CLI（`cli_chat_memory.c:cli_chat_mem_record_gw`）每轮以**单条** `mem.write`
 /// 记录整轮：`data = "用户: <input>\nAgentRT: <reply>[\n[reasoning] <chain>]"`
 /// 且 metadata 无 `role`。TUI 是共享记忆（同一 mem_d）的渲染层，若整轮按单条
-/// `user` 呈现则角色错乱——故按该格式拆分还原；非该格式（TUI 自身记录、或
-/// 其它写入方）原样保留为单条。
-fn split_cli_turn(created: i64, data: &str, tags: &str) -> Vec<MemoryRecord> {
+/// `user` 呈现则角色错乱——故按该格式拆分还原；非该格式（旧 TUI 记录、
+/// 或其它写入方）原样保留为单条。
+fn split_cli_turn(created: i64, data: &str, tags: &str, conv: Option<&str>) -> Vec<MemoryRecord> {
     const USER_PREFIX: &str = "用户: ";
     const ASSISTANT_SEP: &str = "\nAgentRT: ";
     const REASONING_SEP: &str = "\n[reasoning] ";
@@ -352,8 +514,9 @@ fn split_cli_turn(created: i64, data: &str, tags: &str) -> Vec<MemoryRecord> {
         timestamp: ts.clone(),
         tags: tags.to_string(),
         reasoning,
-        // CLI 记录无会话归属，不参与 TUI 会话历史还原（D-14）。
-        conv: None,
+        // 会话归属由写入侧 metadata.conv 提供（0.1.21 S-P1-16）；旧 CLI
+        // 记录无此字段，保持 None 不参与按会话还原。
+        conv: conv.map(str::to_string),
     };
     let Some(rest) = data.strip_prefix(USER_PREFIX) else {
         return vec![single("user", data, None)];
@@ -396,7 +559,7 @@ pub(crate) fn md_str(md: &serde_json::Value, key: &str) -> Option<String> {
 
 /// 解析 ISO 时间戳（YYYY-MM-DDTHH:MM:SS，本地时区墙钟）为 epoch 秒；失败返回 0。
 ///
-/// 与 `seed` / `epoch_to_iso` 一致按本地时区解释（面板按本地时间展示）；
+/// 与 `push_impl` / `epoch_to_iso` 一致按本地时区解释（面板按本地时间展示）；
 /// 返回值为绝对 epoch 秒，可与时区无关地与 `now` 相减算时效衰减。
 fn parse_ts(ts: &str) -> i64 {
     chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S")
@@ -416,10 +579,10 @@ pub(crate) fn epoch_to_iso(secs: i64) -> String {
         .unwrap_or_else(|| Local::now().format("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
-/// 构造记忆模块：TUI 唯一后端为网关记忆服务（`mem.*` RPC，与 CLI 同一
-/// 存储）；无 tokio 运行时时降级为纯内存镜像（不落盘）。
-pub fn build_memory(gateway: &GatewayClient) -> Box<dyn ConversationMemory> {
-    Box::new(GatewayMemory::new(gateway.clone()))
+/// 构造记忆模块：TUI 唯一后端为网关记忆服务（`mem.*`，与 CLI 同一存储）。
+/// 读取由 App 经事件管道水合（query 帧），本构造函数不做 IO。
+pub fn build_memory() -> Box<dyn ConversationMemory> {
+    Box::new(MirrorMemory::new())
 }
 
 #[cfg(test)]

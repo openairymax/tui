@@ -7,7 +7,7 @@
 
 use crate::app::{dep_cn, App};
 use crate::engine::grid;
-use crate::engine::hit::Zone;
+use crate::engine::session::SessionView;
 use crate::gccp::FlowPhase;
 use crate::style;
 use ratatui::{
@@ -17,39 +17,18 @@ use ratatui::{
     widgets::Paragraph,
     Frame,
 };
-use unicode_width::UnicodeWidthStr;
 
 /// 会话 tab 栏（2026-08-21 多会话）：`1 标题 | 2 标题 …` 胶囊。
-/// 当前 tab 高亮（主色底 + 反色字），其余弱化；Alt+1..9 切换 · Ctrl+T 新建，
-/// 左键点击胶囊同样切换（0.1.21 IS-16）。
-pub(super) fn render_tab_bar(f: &mut Frame, area: Rect, app: &mut App) {
-    let n = app.tab_count();
-    let current = app.current_tab_index();
+/// 当前 tab 高亮（主色底 + 反色字），其余弱化；Alt+1..9 切换 · Ctrl+T 新建。
+pub(super) fn render_tab_bar(f: &mut Frame, area: Rect, view: &SessionView) {
     let mut spans: Vec<Span> = vec![Span::styled(" ", Style::default())];
-    // 胶囊左边界逐段推进：登记与排版读同一份宽度，命中区不会与实际
-    // 字形错位（此前只有排版单向推算，无处可查）。
-    let mut x = area.x.saturating_add(1);
-    for i in 0..n {
-        let active = i == current;
+    for (i, tab) in view.tabs().iter().enumerate() {
+        let active = view.active_index() == i;
         // 胶囊标题预算 16 列：按显示宽度裁决，否则全角标题会撑破 tab 栏
         // （一个汉字占 2 列，按字符取 16 实占 32 列，后续 tab 被挤出屏幕）。
-        let title = grid::clip(&app.tab_title(i), 16);
-        let label = format!(" {} {} ", i + 1, title);
-        let w = UnicodeWidthStr::width(label.as_str()) as u16;
-        // 被右边界截断的胶囊只登记可见部分；完全不可见则宽度为 0，
-        // HitMap 直接丢弃（点到屏幕外不存在的东西不该有动作）。
-        app.hits.push(
-            Zone::Tab { n: i + 1 },
-            Rect {
-                x,
-                y: area.y,
-                width: w.min(area.right().saturating_sub(x)),
-                height: 1,
-            },
-        );
-        x = x.saturating_add(w).saturating_add(2);
+        let title = grid::clip(tab.title(), 16);
         spans.push(Span::styled(
-            label,
+            format!(" {} {} ", i + 1, title),
             Style::default()
                 .fg(if active {
                     style::on_color()
@@ -151,7 +130,9 @@ pub(super) fn render_hero(f: &mut Frame, area: Rect, app: &App) {
                 .bg(badge_color)
                 .add_modifier(Modifier::BOLD),
         ));
-        if let crate::gccp::TaskControl::Paused = app.task_control {
+        // 暂停只认 task_state（C-15 / D-13：事实源是 task_state 事件），
+        // 本地不再持有暂停态；中止是用户按键的本地事实，两者正交。
+        if app.task_state == crate::gccp::TaskState::Paused {
             spans.push(Span::styled(
                 "  ⏸ 已暂停 ",
                 Style::default()

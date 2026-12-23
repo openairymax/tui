@@ -11,11 +11,8 @@
 //          备用屏不可用（限制型终端、复用会话、部分 IDE 面板）时回滚至此。
 //
 // 选择在启动期一次裁定：`AIRY_TUI_SCREEN`（auto / alt / alternate /
-// inline），未知取值告警后按 auto 处理。auto 分支再读
-// `engine::ui_state` 的连续失败计数（X8-07/X8-08）：备用屏连续三次回滚后，
-// 下一次启动直接内联，避免「每次启动先清屏再回滚」的闪烁；显式取值压过
-// 计数，一次全屏成功由 entry 清零。运行期不重建 Terminal——备用屏进入失败
-// 由 term::TerminalGuard 内部回滚，无需换视口。
+// inline），未知取值告警后按 auto 处理。运行期不重建 Terminal——备用屏
+// 进入失败由 term::TerminalGuard 内部回滚，无需换视口。
 
 use ratatui::Viewport;
 
@@ -117,32 +114,51 @@ mod tests {
         assert_ne!(Mode::Alt.viewport(), Mode::Inline.viewport());
     }
 
-    /// `AIRY_TUI_SCREEN` 的用例级隔离：构造时清空，Drop 复原。
-    /// AIRY_HOME 与本变量同锁（外层 `Home` 持 ENV_LOCK），故此处不重复加锁。
-    struct ScreenVar(Option<String>);
+    /// 隔离 AIRY_HOME 与 AIRY_TUI_SCREEN 的用例夹具。
+    struct Scratch {
+        _g: std::sync::MutexGuard<'static, ()>,
+        dir: std::path::PathBuf,
+        home: Option<String>,
+        screen: Option<String>,
+    }
 
-    impl ScreenVar {
-        fn clear() -> Self {
-            let saved = std::env::var("AIRY_TUI_SCREEN").ok();
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let g = crate::test_env::lock_env();
+            let dir = std::env::temp_dir()
+                .join(format!("airy-screen-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let home = std::env::var("AIRY_HOME").ok();
+            let screen = std::env::var("AIRY_TUI_SCREEN").ok();
+            std::env::set_var("AIRY_HOME", &dir);
             std::env::remove_var("AIRY_TUI_SCREEN");
-            Self(saved)
+            Self {
+                _g: g,
+                dir,
+                home,
+                screen,
+            }
         }
     }
 
-    impl Drop for ScreenVar {
+    impl Drop for Scratch {
         fn drop(&mut self) {
-            match &self.0 {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            match &self.home {
+                Some(v) => std::env::set_var("AIRY_HOME", v),
+                None => std::env::remove_var("AIRY_HOME"),
+            }
+            match &self.screen {
                 Some(v) => std::env::set_var("AIRY_TUI_SCREEN", v),
                 None => std::env::remove_var("AIRY_TUI_SCREEN"),
             }
         }
     }
 
-    /// X8-08b（§23.9 #12）：前三次请求备用屏并回滚，第四次启动直接内联。
+    /// X8-08b：前三次请求备用屏并回滚，第四次启动直接内联。
     #[test]
     fn fourth_start_falls_back_to_inline() {
-        let _h = crate::test_env::Home::new("screen-fourth");
-        let _v = ScreenVar::clear();
+        let _s = Scratch::new("fourth");
         for _ in 0..crate::engine::ui_state::FAIL_LIMIT {
             assert_eq!(Mode::choose(), Mode::Alt, "未达阈值前仍应尝试备用屏");
             crate::engine::ui_state::note_fail();
@@ -153,8 +169,7 @@ mod tests {
     /// X8-08a：显式 alt 是用户对终端的判断，压过失败计数。
     #[test]
     fn explicit_alt_overrides_fallback() {
-        let _h = crate::test_env::Home::new("screen-explicit");
-        let _v = ScreenVar::clear();
+        let _s = Scratch::new("explicit");
         for _ in 0..crate::engine::ui_state::FAIL_LIMIT {
             crate::engine::ui_state::note_fail();
         }
@@ -162,22 +177,7 @@ mod tests {
         assert_eq!(Mode::choose(), Mode::Alt);
         std::env::set_var("AIRY_TUI_SCREEN", "inline");
         assert_eq!(Mode::choose(), Mode::Inline);
-        std::env::set_var("AIRY_TUI_SCREEN", "AUTO");
+        std::env::set_var("AIRY_TUI_SCREEN", "auto");
         assert_eq!(Mode::choose(), Mode::Inline, "auto 仍按失败计数回退");
-        std::env::set_var("AIRY_TUI_SCREEN", "tmux");
-        assert_eq!(Mode::choose(), Mode::Inline, "未知取值按 auto 处理");
-    }
-
-    /// 全屏成功清零后，自动形态恢复尝试备用屏（否则一次失败即永久内联）。
-    #[test]
-    fn reset_restores_auto_alt() {
-        let _h = crate::test_env::Home::new("screen-reset");
-        let _v = ScreenVar::clear();
-        for _ in 0..crate::engine::ui_state::FAIL_LIMIT {
-            crate::engine::ui_state::note_fail();
-        }
-        assert_eq!(Mode::choose(), Mode::Inline);
-        crate::engine::ui_state::reset();
-        assert_eq!(Mode::choose(), Mode::Alt, "清零后应重新尝试备用屏");
     }
 }

@@ -51,14 +51,9 @@ pub(crate) fn init_file_logger() -> Result<(), Box<dyn std::error::Error>> {
     let path = if let Ok(p) = std::env::var("AGENTRT_TUI_LOG") {
         p
     } else {
-        // 原语义：AIRY_HOME/HOME 均缺失（极端环境）→ Err → 调用方回退
-        // stderr。不能落到 paths::airy_home() 的相对回退，否则日志会写进
-        // 当前工作目录。
-        if std::env::var_os("AIRY_HOME").is_none() && std::env::var_os("HOME").is_none() {
-            return Err("AIRY_HOME/HOME unset".into());
-        }
-        crate::paths::airy_home()
-            .join("logs")
+        // paths::airy_home() 的末级兜底已是绝对路径（S-P1-02），
+        // 不再需要「HOME 缺失就放弃文件日志」的旧保护。
+        crate::paths::log_dir()
             .join("agentrt-tui.log")
             .to_string_lossy()
             .into_owned()
@@ -83,7 +78,14 @@ pub(crate) fn init_file_logger() -> Result<(), Box<dyn std::error::Error>> {
 /// 备用屏 / 光标，**不清屏**——保住 panic 报文可见。所有步骤独立容错。
 fn restore_on_panic() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+    // 鼠标捕获与备用屏同生命周期（X5-06b）：panic 退出后若仍捕获滚轮，
+    // 用户终端会丢失原生滚动与文本选择，且无进程可再释放。
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
     let _ = execute!(io::stdout(), Show);
 }
 
@@ -102,6 +104,8 @@ pub(crate) fn install_panic_hook() {
             return;
         }
         restore_on_panic();
+        // N-1：panic 退出同样落盘——崩溃时 stderr 可能已被备用屏吞掉。
+        crate::engine::exit::record("panic", crate::engine::exit::Code::Internal);
         default_hook(info);
     }));
 }
@@ -315,7 +319,37 @@ pub(crate) struct Probe {
     rx: mpsc::Receiver<Caps>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
-    deadline: Instant,
+    window: CapsWindow,
+}
+
+/// 探测窗口：固定预算 + 单调起点 + 外部取消。
+///
+/// 截止判定独立成器，使「窗口何时关」可由合成时刻直接驱动——超时边界
+/// 无需真睡满 250ms 即可覆盖；生产期由探测线程与回收路径共用同一窗口，
+/// 避免两处各算一个截止时刻而漂移。
+#[derive(Clone, Copy)]
+struct CapsWindow {
+    started: Instant,
+    budget: Duration,
+}
+
+impl CapsWindow {
+    fn new(budget: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            budget,
+        }
+    }
+
+    /// 距关闭的剩余时间；已过期返回零，供阻塞等待直接使用。
+    fn left_at(&self, now: Instant) -> Duration {
+        self.budget.saturating_sub(now.saturating_duration_since(self.started))
+    }
+
+    /// 窗口是否关闭：取消优先于超时，两者任一成立即关。
+    fn closed_at(&self, now: Instant, stop: &AtomicBool) -> bool {
+        stop.load(Ordering::Relaxed) || self.left_at(now).is_zero()
+    }
 }
 
 impl Probe {
@@ -327,22 +361,23 @@ impl Probe {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let window = CapsWindow::new(Duration::from_millis(CAP_PROBE_TIMEOUT_MS));
         let handle = std::thread::Builder::new()
             .name("caps-probe".into())
-            .spawn(move || probe_loop(&flag, &tx))
+            .spawn(move || probe_loop(&flag, &tx, window))
             .ok()?;
         Some(Self {
             rx,
             stop,
             handle: Some(handle),
-            deadline: Instant::now() + Duration::from_millis(CAP_PROBE_TIMEOUT_MS),
+            window,
         })
     }
 
     /// 等待探测结论并回收线程；窗口内无应答时返回空结论。
     pub(crate) fn collect(&mut self) -> Caps {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        let caps = self.rx.recv_timeout(left).unwrap_or_default();
+        let left = self.window.left_at(Instant::now());
+        let caps = await_caps(&self.rx, left);
         self.shutdown();
         caps
     }
@@ -361,21 +396,31 @@ impl Drop for Probe {
     }
 }
 
+/// 在预算内等待探测结论；无应答按默认能力返回，绝不无限期阻塞调用方。
+///
+/// 启动路径的重绘、状态恢复与事件循环都不等待终端回包：这里最多等到
+/// 窗口剩余时间，静默终端也照常进入主循环，只是能力保持未探明。
+fn await_caps(rx: &mpsc::Receiver<Caps>, budget: Duration) -> Caps {
+    rx.recv_timeout(budget).unwrap_or_default()
+}
+
 /// 显式主题（AIRY_TUI_THEME）优先于一切探测结论。
 fn explicit_theme() -> bool {
     std::env::var("AIRY_TUI_THEME")
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "light" | "dark"))
 }
 
-/// 探测线程主体：先发 OSC11 与 DEC2031 查询，再按短片轮询原始输入。
-fn probe_loop(stop: &AtomicBool, tx: &mpsc::Sender<Caps>) {
-    if !emit_seq("\x1b]11;?\x1b\\\x1b[?996n") {
+/// 探测线程主体：先写出四问查询帧，再按短片轮询原始输入。
+///
+/// 查询写失败（已在 probe::send_query 内整帧重试一次）说明终端通道不可
+/// 用：立刻回空结论，让启动继续走默认能力，不占用探测窗口。
+fn probe_loop(stop: &AtomicBool, tx: &mpsc::Sender<Caps>, window: CapsWindow) {
+    if probe::send_query(io::stdout()).is_err() {
         let _ = tx.send(Caps::default());
         return;
     }
-    let end = Instant::now() + Duration::from_millis(CAP_PROBE_TIMEOUT_MS);
     let mut buf = Vec::with_capacity(256);
-    while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+    while !window.closed_at(Instant::now(), stop) {
         if !read_some(&mut buf) {
             std::thread::sleep(Duration::from_millis(10));
             continue;
@@ -470,6 +515,7 @@ pub(crate) fn copy_text(text: &str) -> bool {
     platform_copy(text)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +557,62 @@ mod tests {
     #[test]
     fn notify_without_tty_reports_failure() {
         assert!(notify("Airymax", "回合完成").is_none());
+    }
+
+    /// 窗口边界：预算前后 1ms 必须精确落在两侧，且不允许负剩余。
+    #[test]
+    fn caps_window_edges_are_exact() {
+        let w = CapsWindow {
+            started: Instant::now(),
+            budget: Duration::from_millis(250),
+        };
+        let at = |ms| w.started + Duration::from_millis(ms);
+        assert!(!w.closed_at(at(0), &AtomicBool::new(false)), "起点未关");
+        assert!(!w.closed_at(at(249), &AtomicBool::new(false)), "差 1ms 未关");
+        assert!(w.closed_at(at(250), &AtomicBool::new(false)), "到点即关");
+        assert!(w.closed_at(at(251), &AtomicBool::new(false)), "过点仍关");
+        assert_eq!(w.left_at(at(0)), Duration::from_millis(250));
+        assert_eq!(w.left_at(at(100)), Duration::from_millis(150));
+        assert_eq!(w.left_at(at(9_999)), Duration::ZERO, "剩余不得为负");
+    }
+
+    /// 取消路径：不等到期，取消标志一到窗口立即关闭。
+    #[test]
+    fn caps_window_cancel_closes_early() {
+        let w = CapsWindow {
+            started: Instant::now(),
+            budget: Duration::from_millis(250),
+        };
+        let stop = AtomicBool::new(false);
+        assert!(!w.closed_at(w.started, &stop));
+        stop.store(true, Ordering::Relaxed);
+        assert!(w.closed_at(w.started, &stop), "取消须先于超时生效");
+    }
+
+    /// 无应答：等待必须按预算返回默认能力，绝不挂住启动路径。
+    #[test]
+    fn silent_probe_returns_by_budget() {
+        let (_tx, rx) = mpsc::channel::<Caps>();
+        let started = Instant::now();
+        let caps = await_caps(&rx, Duration::from_millis(30));
+        assert_eq!(caps, Caps::default(), "无应答按默认能力");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "等待必须被预算截断"
+        );
+    }
+
+    /// 有应答：结论原样交回，不做二次加工。
+    #[test]
+    fn probe_reply_is_delivered() {
+        let (tx, rx) = mpsc::channel();
+        let want = Caps {
+            scheme: None,
+            sync_output: Some(super::probe::Sync::On),
+            kitty: Some(true),
+            truecolor: true,
+        };
+        tx.send(want).expect("接收端仍存活");
+        assert_eq!(await_caps(&rx, Duration::from_millis(30)), want);
     }
 }

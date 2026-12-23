@@ -29,12 +29,15 @@ impl App {
         if self.backend_rx.is_some() {
             return;
         }
-        let dir = crate::app::daemonlog::log_dir();
+        let dirs = crate::app::daemonlog::log_dirs();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let entries = tokio::time::timeout(DLOG_TIMEOUT, crate::app::daemonlog::tail_all(&dir))
-                .await
-                .unwrap_or_default();
+            let entries = tokio::time::timeout(
+                DLOG_TIMEOUT,
+                crate::app::daemonlog::tail_dirs(&dirs),
+            )
+            .await
+            .unwrap_or_default();
             let _ = tx.send(entries);
         });
         self.backend_rx = Some(rx);
@@ -71,7 +74,6 @@ impl App {
     pub fn open_dlogs(&mut self) {
         self.active_panel = ActivePanel::BackendLog;
         self.backend_logs_scroll = 0;
-        self.stop_hall_watch();
         self.start_dlogs();
     }
 

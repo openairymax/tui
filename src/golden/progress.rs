@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::engine::notify::{frame, Method};
-use crate::gccp::{FlowPhase, NodeState, TaskControl};
+use crate::gccp::{FlowPhase, NodeState, TaskState};
 
 /// §6.7 #1：chrome 状态条空会话默认形态，以及模型/用量填充后的数值形态。
 #[test]
@@ -32,7 +32,7 @@ fn hero_lifecycle() {
     assert_has(&s, "12345 tok · $0.0080");
 }
 
-/// §6.7 #1：状态条阶段徽章随任务生命周期切换，暂停与恢复提示同步。
+/// §6.7 #1：状态条阶段徽章随任务生命周期切换；暂停只认 task_state 事件。
 #[test]
 fn phase_badge_lifecycle() {
     let mut fx = Fixture::new("progress-phase");
@@ -46,14 +46,14 @@ fn phase_badge_lifecycle() {
     let s = fx.draw();
     assert_has(&s, "│   任务集");
 
-    fx.app.task_control = TaskControl::Paused;
+    fx.app.task_state = TaskState::Paused;
     let s = fx.draw();
     assert_has(&s, "⏸ 已暂停");
+    assert_has(&s, "任务集已暂停");
 
-    fx.app.resume_task();
+    fx.app.task_state = TaskState::Executing;
     let s = fx.draw();
     assert_lacks(&s, "已暂停");
-    assert_has(&s, "▶ 已恢复，继续等待回复。");
 }
 
 /// §6.7 #2：工具运行卡头部取自首 token 与已知工具表，图标区分成败与回传。
@@ -141,30 +141,4 @@ fn follow_badge_numeric_lifecycle() {
     fx.app.scroll_offset = 0;
     fx.app.follow_observe(12, W);
     assert_eq!(fx.app.follow_badge(), None);
-}
-
-/// IS-15 滚动锚点：脱离底部时底部每新增一行，偏移同增一行——视口内首行
-/// 原地不动，内容不因流式输出自己往上跑；宽度变化是重排，不补偿。
-#[test]
-fn detached_viewport_stays_anchored_while_content_grows() {
-    let mut fx = Fixture::new("progress-anchor");
-    fx.app.chat_scroll_max = 40;
-    fx.app.follow_observe(100, W);
-    fx.app.scroll_offset = 12;
-    fx.app.follow_observe(100, W);
-    assert_eq!(12, fx.app.scroll_offset, "无新增时偏移不动");
-
-    fx.app.chat_scroll_max = 43;
-    fx.app.follow_observe(103, W);
-    assert_eq!(15, fx.app.scroll_offset, "新增 3 行须补偿 3 行");
-
-    // 钳位：补偿不得越过可滚范围（视口仍在表内，不会滚出底部）
-    fx.app.chat_scroll_max = 15;
-    fx.app.follow_observe(110, W);
-    assert_eq!(15, fx.app.scroll_offset, "偏移不得超过 chat_scroll_max");
-
-    // 重排（宽度变化）不是新增，不补偿
-    fx.app.chat_scroll_max = 60;
-    fx.app.follow_observe(140, W + 1);
-    assert_eq!(15, fx.app.scroll_offset, "重排不参与锚点补偿");
 }

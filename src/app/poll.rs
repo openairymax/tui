@@ -4,14 +4,16 @@
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
 // 异步轮询：chain / ops / hall / pending / approvals 的状态推进与结果落地。
+
 use std::collections::VecDeque;
 
+use crate::app::command::OpsStage;
 use crate::budget::MAX_DEDUPE_KEYS;
 use crate::engine::grid;
 
 use super::*;
 
-/// 事件流面板本地缓存上限（M5 W4）：SSE 增量 + RPC 兜底两路数据合并后
+/// 事件流面板本地缓存上限（M5 W4）：查询节拍增量与本地合并两路数据
 /// 保留最新 N 条（渲染 take 256，缓存留余量防抖动）。
 const HALL_EVENTS_MAX: usize = 1024;
 
@@ -28,12 +30,12 @@ fn event_order(e: &HallEvent) -> (u64, u64) {
     (if e.gseq > 0 { e.gseq } else { e.seq }, e.seq)
 }
 
-/// 合并本地事件与拉取/推送事件（M5 W4）。
+/// 合并本地事件与查询拉取事件（M5 W4）。
 ///
 /// hall_events 保持升序（渲染层 rev 展示最新在前）；合并按 (ts_utc, gseq)
 /// 稳定全局序（与 gateway hall.replay/hall.stream 同一排序口径），以
-/// file_id 去重（事件文件 id 全局唯一）。SSE 增量与 RPC 全量两路数据在
-/// gateway 侧同为扁平事件形态（SSoT），此处即可用同一合并逻辑收敛。
+/// file_id 去重（事件文件 id 全局唯一）。每次查询拉取与本地缓存同形态
+/// （gateway 侧 SSoT），此处即可用同一合并逻辑收敛。
 ///
 /// `seen` 是跨轮次的有界去重键 LRU（§6.10 #5）：本地窗口只保留最新
 /// HALL_EVENTS_MAX 条，窗口外的旧事件若被 RPC 全量重放，仅靠窗口内去重
@@ -59,7 +61,11 @@ fn merge_hall_events(
     }
     if !fresh.is_empty() {
         // 先排序再记键：LRU 按时间序淘汰，留下的是最新 256 个键
-        fresh.sort_by(|a, b| a.ts_utc.cmp(&b.ts_utc).then_with(|| event_order(a).cmp(&event_order(b))));
+        fresh.sort_by(|a, b| {
+            a.ts_utc
+                .cmp(&b.ts_utc)
+                .then_with(|| event_order(a).cmp(&event_order(b)))
+        });
         for ev in &fresh {
             if let Some(key) = event_key(ev) {
                 seen.push_back(key.to_string());
@@ -69,7 +75,11 @@ fn merge_hall_events(
             seen.pop_front();
         }
         local.extend(fresh);
-        local.sort_by(|a, b| a.ts_utc.cmp(&b.ts_utc).then_with(|| event_order(a).cmp(&event_order(b))));
+        local.sort_by(|a, b| {
+            a.ts_utc
+                .cmp(&b.ts_utc)
+                .then_with(|| event_order(a).cmp(&event_order(b)))
+        });
         local.dedup_by(|a, b| !a.file_id.is_empty() && a.file_id == b.file_id);
     }
     if local.len() > HALL_EVENTS_MAX {
@@ -79,111 +89,96 @@ fn merge_hall_events(
 }
 
 impl App {
-    /// 消费 /chain 的异步结果并渲染进对话区。
+    /// 摘取 /chain 的查询应答并渲染进对话区（观察面读经 query 帧）。
     pub fn poll_chain(&mut self) {
-        let Some(mut rx) = self.chain_pending.take() else {
+        let Some(list) = self.chain_pending else {
             return;
         };
-        let recv = rx.try_recv();
-        if recv.is_ok() {
-            self.mark_landed(Lane::Poll);
-        }
-        match recv {
-            Ok(outcome) => match outcome {
-                ChainOutcome::Tasks(Ok(tasks)) => {
-                    if tasks.is_empty() {
-                        self.add_message(
-                            MessageRole::System,
-                            "决策链为空：暂无任务文件（$AIRY_HOME/data/agentrt/hall）。"
-                                .to_string(),
-                        );
-                        return;
-                    }
-                    let mut text = format!("任务列表（{} 个，最新在前）", tasks.len());
-                    for t in tasks.iter().take(20) {
-                        text.push_str(&format!(
-                            "\n  {} · {} 事件 · {}",
-                            t.task_id, t.event_count, t.latest_ts
-                        ));
-                    }
-                    if tasks.len() > 20 {
-                        text.push_str(&format!(
-                            "\n  … 另有 {} 个（/chain <task_id> 查看决策链）",
-                            tasks.len() - 20
-                        ));
-                    } else {
-                        text.push_str("\n  /chain <task_id> 查看决策链");
-                    }
-                    self.add_message(MessageRole::System, text);
-                }
-                ChainOutcome::Tasks(Err(e)) => {
-                    self.add_message(MessageRole::System, format!("任务列表读取失败：{}", e));
-                }
-                ChainOutcome::Events(Ok(events)) => {
-                    let tid = self.chain_task.clone();
-                    if events.is_empty() {
-                        self.add_message(
-                            MessageRole::System,
-                            format!("决策链为空：任务「{}」暂无事件。", tid),
-                        );
-                        return;
-                    }
-                    let mut text =
-                        format!("决策链「{}」（{} 条事件，gseq 因果序）", tid, events.len());
-                    for e in events.iter().take(64) {
-                        text.push_str(&format!("\n  {}", crate::panels::events::event_line(e, 96)));
-                    }
-                    if events.len() > 64 {
-                        text.push_str(&format!(
-                            "\n  … 另有 {} 条（详见 F7 事件流面板）",
-                            events.len() - 64
-                        ));
-                    }
-                    self.add_message(MessageRole::System, text);
-                }
-                ChainOutcome::Events(Err(e)) => {
-                    self.add_message(MessageRole::System, format!("决策链读取失败：{}", e));
-                }
-            },
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.chain_pending = Some(rx);
+        let id = if list { "chain.tasks" } else { "chain.replay" };
+        let Some(reply) = self.take_query(id) else {
+            // 管道已退出：应答永远不会到达，清掉在途标记，避免命令永久卡住
+            if !self.pipe_alive() {
+                self.chain_pending = None;
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            return;
+        };
+        self.chain_pending = None;
+        self.mark_landed(Lane::Poll);
+        match reply {
+            Ok(v) if list => {
+                let tasks: Vec<HallTask> = v
+                    .get("tasks")
+                    .and_then(|t| serde_json::from_value(t.clone()).ok())
+                    .unwrap_or_default();
+                if tasks.is_empty() {
+                    self.add_message(
+                        MessageRole::System,
+                        "决策链为空：暂无任务文件（$AIRY_HOME/data/agentrt/hall）。".to_string(),
+                    );
+                    return;
+                }
+                let mut text = format!("任务列表（{} 个，最新在前）", tasks.len());
+                for t in tasks.iter().take(20) {
+                    text.push_str(&format!(
+                        "\n  {} · {} 事件 · {}",
+                        t.task_id, t.event_count, t.latest_ts
+                    ));
+                }
+                if tasks.len() > 20 {
+                    text.push_str(&format!(
+                        "\n  … 另有 {} 个（/chain <task_id> 查看决策链）",
+                        tasks.len() - 20
+                    ));
+                } else {
+                    text.push_str("\n  /chain <task_id> 查看决策链");
+                }
+                self.add_message(MessageRole::System, text);
+            }
+            Ok(v) => {
+                let events: Vec<HallEvent> = v
+                    .get("events")
+                    .and_then(|e| serde_json::from_value(e.clone()).ok())
+                    .unwrap_or_default();
+                let tid = self.chain_task.clone();
+                if events.is_empty() {
+                    self.add_message(
+                        MessageRole::System,
+                        format!("决策链为空：任务「{}」暂无事件。", tid),
+                    );
+                    return;
+                }
+                let mut text = format!("决策链「{}」（{} 条事件，gseq 因果序）", tid, events.len());
+                for e in events.iter().take(64) {
+                    text.push_str(&format!("\n  {}", crate::panels::events::event_line(e, 96)));
+                }
+                if events.len() > 64 {
+                    text.push_str(&format!(
+                        "\n  … 另有 {} 条（详见 F7 事件流面板）",
+                        events.len() - 64
+                    ));
+                }
+                self.add_message(MessageRole::System, text);
+            }
+            Err(e) if list => {
+                self.add_message(MessageRole::System, format!("任务列表读取失败：{}", e));
+            }
+            Err(e) => {
+                self.add_message(MessageRole::System, format!("决策链读取失败：{}", e));
+            }
         }
     }
 
-    /// 消费运维命令的异步结果并渲染进对话区。
+    /// 消费运维命令的查询应答并渲染进对话区。
+    ///
+    /// 两类在途：/daemons（每域一条 `ops.daemon.{i}`，收齐后一次性成表）
+    /// 与通用单方法（`ops.call`）。应答按 id 摘取；管道已退出则如实报错，
+    /// 不让命令卡在「检查中」。
     pub fn poll_ops(&mut self) {
-        let Some(mut rx) = self.ops_pending.take() else {
-            return;
-        };
-        let recv = rx.try_recv();
-        if recv.is_ok() {
-            self.mark_landed(Lane::Poll);
-        }
-        match recv {
-            Ok(outcome) => match outcome {
-                OpsOutcome::Daemons(results) => {
-                    let online = results.iter().filter(|(_, r)| r.is_ok()).count();
-                    let mut text =
-                        format!("daemon 在线状态（{} / {} 在线）", online, results.len());
-                    for (ns, r) in results {
-                        // /daemons 与 5s 保活探测同源（都是真实 RPC），结果一并
-                        // 回填健康表；只在状态迁移时记错误，避免重复刷屏。
-                        let ok = r.is_ok();
-                        let err = r.as_ref().err().map(|e| e.to_string());
-                        self.note_dep(&ns, ok, self.clock_ms, err.as_deref());
-                        let (icon, st) = if ok {
-                            ("✓", "在线")
-                        } else {
-                            ("✗", "离线")
-                        };
-                        text.push_str(&format!("\n  {} {} {}", icon, st, ns));
-                    }
-                    self.sync_banner(self.clock_ms);
-                    self.add_message(MessageRole::System, text);
-                }
-                OpsOutcome::Call(Ok(v)) => {
+        match self.ops_q.take() {
+            None => {}
+            Some(OpsStage::Call) => match self.take_query("ops.call") {
+                Some(Ok(v)) => {
+                    self.mark_landed(Lane::Poll);
                     // C-19：/models 与 /rpc llm.slots_get 同一份带 slots 的结果，
                     // 顺手刷新徽标判据，避免用户必须重启 TUI 才看到新槽位。
                     self.absorb_slots(&v);
@@ -193,29 +188,82 @@ impl App {
                         format!("{} 结果：\n{}", self.ops_label, pretty),
                     );
                 }
-                OpsOutcome::Call(Err(e)) => {
+                Some(Err(e)) => {
+                    self.mark_landed(Lane::Poll);
                     self.add_message(
                         MessageRole::System,
                         format!("{} 调用失败：{}", self.ops_label, e),
                     );
                 }
+                None if !self.pipe_alive() => {
+                    self.add_message(
+                        MessageRole::System,
+                        format!("{} 调用失败：事件管道不可用", self.ops_label),
+                    );
+                }
+                None => self.ops_q = Some(OpsStage::Call),
             },
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.ops_pending = Some(rx);
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            Some(st @ OpsStage::Daemons { .. }) => self.poll_ops_daemons(st),
         }
     }
 
-    /// hall 面板（看板/事件流）数据拉取：面板激活时刷新。
+    /// /daemons 聚合应答收集：全部到齐后一次性渲染，缺应答保留在途。
+    fn poll_ops_daemons(&mut self, st: OpsStage) {
+        let OpsStage::Daemons {
+            mut pending,
+            mut results,
+        } = st
+        else {
+            return;
+        };
+        let mut i = 0;
+        while i < pending.len() {
+            if let Some(r) = self.take_query(&pending[i].1) {
+                let (ns, _) = pending.remove(i);
+                results.push((ns, r));
+            } else {
+                i += 1;
+            }
+        }
+        if pending.is_empty() {
+            self.mark_landed(Lane::Poll);
+            self.land_ops_daemons(results);
+            return;
+        }
+        if !self.pipe_alive() {
+            self.add_message(MessageRole::System, "daemon 检查失败：事件管道不可用".to_string());
+            return;
+        }
+        self.ops_q = Some(OpsStage::Daemons { pending, results });
+    }
+
+    /// /daemons 结果落地：在线统计 + 健康表回填 + 对话区成表。
+    fn land_ops_daemons(&mut self, results: Vec<(String, Result<serde_json::Value, String>)>) {
+        let online = results.iter().filter(|(_, r)| r.is_ok()).count();
+        let mut text = format!("daemon 在线状态（{} / {} 在线）", online, results.len());
+        for (ns, r) in results {
+            // /daemons 与 5s 保活探测同源（都是真实查询），结果一并回填
+            // 健康表；只在状态迁移时记错误，避免重复刷屏。
+            let ok = r.is_ok();
+            let err = r.as_ref().err().cloned();
+            self.note_dep(&ns, ok, self.clock_ms, err.as_deref());
+            let (icon, st) = if ok {
+                ("✓", "在线")
+            } else {
+                ("✗", "离线")
+            };
+            text.push_str(&format!("\n  {} {} {}", icon, st, ns));
+        }
+        self.sync_banner(self.clock_ms);
+        self.add_message(MessageRole::System, text);
+    }
+
+    /// hall 面板（看板/事件流）数据拉取：面板激活时按节拍下发查询帧。
     ///
-    /// 看板 = hall.board（hall 事件任务 + 在线 agent）；
+    /// 看板 = hall.board（work_hall 持久化实例 + 在线 agent）；
     /// 事件流 = hall.stream（全局 gseq 因果序，最新 512 条）。
-    /// 数据经 gateway 统一转发，任何前端看到同一份状态。
-    ///
-    /// M5 W4 数据源统一：hall.watch SSE 推送内容被真实消费——事件流面板
-    /// 增量插入（实时上屏，RPC pull 仅作节拍兜底合并）；看板是聚合快照，
-    /// 推送只作刷新触发（提前 pull），与 RPC 轮询互补。
+    /// 观察面读统一走 D-15 query 帧：CLI 同步取值后回 query_result，应答按
+    /// id 暂存，本函数摘取后更新面板缓存（不自建 SSE/HTTP 连接）。
     ///
     /// `due` 由主循环传入（`Beats::has(Beat::Hall)`）：拉取节拍归 L4 调度表，
     /// 此处不再自持 1s 节流时钟（0.1.18 §5A.3 W4）。
@@ -224,93 +272,75 @@ impl App {
             return;
         }
         let want_board = self.active_panel == ActivePanel::Board;
-        // hall.watch 推送消费（2026-08-21 事件驱动；M5 W4 内容级消费）
-        if let Some(rx) = &mut self.hall_watch_rx {
-            if want_board {
-                // 看板为聚合快照：任何推送只作刷新触发（跳过节流提前 pull）
-                let mut pushed = false;
-                while rx.try_recv().is_ok() {
-                    pushed = true;
+        // 在途应答：摘到即落地；管道已退出则该请求永远不会应答，放弃等待
+        if let Some(q_board) = self.hall_q {
+            let id = if q_board { "hall.board" } else { "hall.stream" };
+            match self.take_query(id) {
+                Some(reply) => {
+                    self.hall_q = None;
+                    self.land_hall(q_board, reply);
                 }
-                if pushed {
-                    self.hall_force = true;
+                None if !self.pipe_alive() => self.hall_q = None,
+                // 上一请求仍在途：即使节拍到期也不重复下发（慢请求不丢）
+                None => return,
+            }
+        }
+        // 节拍门控：Beat::Hall 到期才发起拉取（事件流面板的刷新即此查询节拍）
+        if self.hall_q.is_some() || !due {
+            return;
+        }
+        let (id, params) = if want_board {
+            ("hall.board", serde_json::json!({}))
+        } else {
+            ("hall.stream", serde_json::json!({ "limit": 512 }))
+        };
+        match self.send_query(id, id, &params) {
+            Ok(()) => self.hall_q = Some(want_board),
+            Err(e) => self.set_hall_error(id, &e),
+        }
+    }
+
+    /// 查询应答落地：看板整体替换，事件流增量合并（按 file_id 去重入列）。
+    fn land_hall(&mut self, board: bool, reply: Result<serde_json::Value, String>) {
+        if board {
+            let parsed = reply
+                .and_then(|v| serde_json::from_value::<HallBoard>(v).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(b) => {
+                    self.hall_board = Some(b);
+                    self.mark_landed(Lane::Panel);
+                    self.clear_hall_error("hall.board");
                 }
-            } else {
-                // 事件流：推送内容即事件（与 hall.stream 同形态），增量入列
-                let mut incoming: Vec<HallEvent> = Vec::new();
-                while let Ok(raw) = rx.try_recv() {
-                    if let Ok(evt) = serde_json::from_str::<HallEvent>(&raw) {
-                        incoming.push(evt);
-                    }
+                Err(e) => {
+                    self.set_hall_error("hall.board", &e);
+                    log::warn!("hall.board 拉取失败: {}", e);
                 }
-                if !incoming.is_empty() {
+            }
+            return;
+        }
+        match reply {
+            Ok(v) => {
+                let evts: Vec<HallEvent> = v
+                    .get("events")
+                    .and_then(|e| serde_json::from_value(e.clone()).ok())
+                    .unwrap_or_default();
+                if !evts.is_empty() {
                     self.mark_landed(Lane::Panel);
                 }
-                merge_hall_events(&mut self.hall_events, incoming, &mut self.hall_seen);
+                merge_hall_events(&mut self.hall_events, evts, &mut self.hall_seen);
+                self.clear_hall_error("hall.stream");
+            }
+            Err(e) => {
+                self.set_hall_error("hall.stream", &e);
+                log::warn!("hall.stream 拉取失败: {}", e);
             }
         }
-        // 消费在途结果（pull 结果与本地合并去重，避免覆盖 SSE 增量）
-        let mut in_flight = false;
-        if let Some(mut rx) = self.hall_poll_rx.take() {
-            match rx.try_recv() {
-                Ok(HallPollOutcome::Board(r)) => match r {
-                    Ok(b) => {
-                        self.hall_board = Some(b);
-                        self.mark_landed(Lane::Panel);
-                        self.clear_hall_error("hall.board");
-                    }
-                    Err(e) => {
-                        self.set_hall_error("hall.board", &e);
-                        log::warn!("hall.board 拉取失败: {}", e);
-                    }
-                },
-                Ok(HallPollOutcome::Events(r)) => match r {
-                    Ok(evts) => {
-                        if !evts.is_empty() {
-                            self.mark_landed(Lane::Panel);
-                        }
-                        merge_hall_events(&mut self.hall_events, evts, &mut self.hall_seen);
-                        self.clear_hall_error("hall.stream");
-                    }
-                    Err(e) => {
-                        self.set_hall_error("hall.stream", &e);
-                        log::warn!("hall.stream 拉取失败: {}", e);
-                    }
-                },
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    // 上次请求仍在途：保留接收端，本轮不再发起新请求
-                    in_flight = true;
-                    self.hall_poll_rx = Some(rx);
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
-            }
-        }
-        // 上一请求仍在途：跳过本轮——即使节拍到期也不重复 spawn 覆盖
-        // 在途接收端（否则慢请求结果丢失、gateway 每次节拍被多发一次无效请求）
-        if in_flight {
-            return;
-        }
-        // 节拍门控：Beat::Hall 到期才发起拉取（事件流面板的实时增量由 SSE
-        // 驱动，本 pull 仅作兜底）
-        if !due {
-            return;
-        }
-        let gw = self.gateway.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            if want_board {
-                let _ = tx.send(HallPollOutcome::Board(gw.hall_board().await));
-            } else {
-                let _ = tx.send(HallPollOutcome::Events(gw.hall_stream(512).await));
-            }
-        });
-        self.hall_poll_rx = Some(rx);
     }
 
     /// hall 拉取失败：记录失败态（board.rs 区分"正在加载"与"失败/离线"）
     /// 并在状态变化时追加一条 F3 日志——内容相同不重复刷屏（离线时轮询
     /// 每秒重试一次，日志只记一次变化，文件日志仍逐条记录）。
-    fn set_hall_error(&mut self, source: &str, err: &anyhow::Error) {
+    fn set_hall_error(&mut self, source: &str, err: &str) {
         let msg = format!("{} 拉取失败：{}", source, err);
         let changed = self.hall_error.as_deref() != Some(msg.as_str());
         self.hall_error = Some(msg.clone());
@@ -339,28 +369,10 @@ impl App {
         std::mem::take(&mut self.hall_force)
     }
 
-    /// 订阅 hall.watch SSE 推送流（2026-08-21 事件流驱动；Board/Events 面板
-    /// 激活时调用）。收到任何推送事件 → 立即刷新（跳过 1s 节流），轮询保留
-    /// 为断连/离线兜底。
-    pub fn start_hall_watch(&mut self) {
-        if self.hall_watch_rx.is_none() {
-            self.hall_watch_rx = Some(self.gateway.hall_watch_events());
-            log::debug!("hall.watch: SSE 推送订阅已启动");
-        }
-    }
-
-    /// 停止 hall.watch SSE 订阅（离开面板时调用；drop 接收端使 watch 任务退出）。
-    pub fn stop_hall_watch(&mut self) {
-        if self.hall_watch_rx.take().is_some() {
-            log::debug!("hall.watch: SSE 推送订阅已停止");
-        }
-    }
-
     /* ---- 2026-08-17：F6/F7 面板交互（光标 + 过滤）---- */
 
     /// 主循环轮询：后台请求完成则应用结果（返回是否有待办请求，供渲染循环判断）。
     ///
-    /// 用户暂停（Ctrl+Z）期间不消费结果——请求继续在网关执行，恢复后结果照常应用。
     /// 流式请求（StreamRound）：先消费 mpsc 增量块实时追加到 streaming_text，
     /// 再检查 oneshot 完整结果（结束信号）——**结果到达即落定**，不受上屏
     /// 动画进度影响（0.1.18 B2-6）。
@@ -368,9 +380,6 @@ impl App {
     /// `approvals_due` 由主循环传入（`Beats::has(Beat::Approvals)`）：审批轮询
     /// 节拍归 L4 调度表，此处不再自持 1.5s 节流时钟（0.1.18 §5A.3 W4）。
     pub fn poll_pending(&mut self, approvals_due: bool) -> bool {
-        if self.task_control == TaskControl::Paused {
-            return true;
-        }
         // 审批轮询：请求在途时查询 tool.pending（在借用 self.pending 前调用，
         // 且 poll_approvals 内部自判 pending 是否存在）
         self.poll_approvals(approvals_due);
@@ -458,14 +467,27 @@ impl App {
         // 打字机 reveal 追平。动画只作用于流式期间，**不构成落定门控**：
         // 关闭动画（默认）时上屏与落定同刻；开启动画时落定会丢弃未播完的
         // 余量，用户感知为"结果到达即完成"，而非"等动画播完"。
-        let outcome = match p.rx.try_recv() {
-            Ok(o) => o,
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.pending = Some(p);
-                return true;
+        // D-15：TurnState 的结果来自查询帧应答（不经 oneshot）。应答未到
+        // 即原样放回；管道已退出则按失败落定，避免 loading 悬死。
+        let outcome = if matches!(&p.kind, PendingKind::TurnState) {
+            match self.take_query("turns.get") {
+                Some(r) => PendingOutcome::Turns(r.map_err(|e| anyhow!(e))),
+                None if !self.pipe_alive() => PendingOutcome::Turns(Err(anyhow!("事件管道不可用"))),
+                None => {
+                    self.pending = Some(p);
+                    return true;
+                }
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                PendingOutcome::Run(Err(anyhow!("LLM 后台任务异常终止")))
+        } else {
+            match p.rx.try_recv() {
+                Ok(o) => o,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    self.pending = Some(p);
+                    return true;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    PendingOutcome::Run(Err(anyhow!("LLM 后台任务异常终止")))
+                }
             }
         };
         // 取走 kind（p 已具所有权），先清 loading，再应用结果；pending 在上方
@@ -508,63 +530,45 @@ impl App {
         self.pending.is_some()
     }
 
-    /// 审批轮询：后台请求进行中时查询 tool_d pending 审批列表。
+    /// 审批同步：把事件投影里的待批行同步到界面队列。
     ///
-    /// 被静态审批拒绝（如 shell_run）的工具会阻塞等待 tool.approve 决议
-    /// （AIRY_TOOL_APPROVAL_MODE=interactive）。此处轮询工具侧 pending，
-    /// 有新请求则上屏提示用户按 a/A/n 决议（Claude Code 风格 permission prompt）。
+    /// 审批请求由 CLI 经事件流（control_request）直达，投影按 request_id
+    /// 建行；本地决议把 Answer 折回投影，行随即收口。不再向网关轮询
+    /// pending，也不存在「渠道故障」这条独立失败路径——管道断了事件流
+    /// 本身就会停，队列随运行结束一并清空。
     ///
-    /// `due` 为 L4 调度表给出的 `Beat::Approvals` 到期信号：只门控**发起**新查询，
-    /// 在途结果每轮照常消费（结果不因节拍未到而滞留）。
+    /// `due` 为 L4 调度表给出的 `Beat::Approvals` 到期信号：只门控快照
+    /// 读取（克隆整份投影有成本），不是数据可用性的前提。
     pub(super) fn poll_approvals(&mut self, due: bool) {
-        // 仅当后台请求进行中（工具执行可能正在等待审批）
-        if self.pending.is_none() {
+        if self.pending.is_none() || !due {
             return;
         }
-        // 消费在途轮询结果（上次 spawn 的异步查询）
-        if let Some(mut rx) = self.approval_poll_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(pending_list)) => {
-                    // 新请求：去重后上屏提示
-                    for a in pending_list {
-                        if !self.approvals.iter().any(|x| x.request_id == a.request_id) {
-                            self.mark_landed(Lane::Poll);
-                            self.approvals.push(a.clone());
-                            self.add_message(
-                                MessageRole::System,
-                                format!(
-                                    "工具「{}」请求权限执行（agent: {}，参数: {}）\n按 y=允许本次 · a=本会话总是 · n=拒绝（Esc 拒绝）",
-                                    a.tool, a.agent_id, grid::clip(&a.params, 160)
-                                ),
-                            );
-                            self.add_log(
-                                "INFO",
-                                format!("权限审批待决议: {} ({})", a.tool, a.request_id),
-                            );
-                        }
-                    }
-                }
-                Ok(Err(e)) => self.reject_unavailable(&e),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    // 尚未返回：存回，下次继续
-                    self.approval_poll_rx = Some(rx);
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    // 查询任务异常结束：忽略，下个周期重新发起
-                }
+        let Some(ev) = self.ev.clone() else {
+            return;
+        };
+        let proj = ev.snapshot();
+        for r in proj.approvals().pending() {
+            if self.approvals.iter().any(|x| x.request_id == r.id) {
+                continue;
             }
+            self.mark_landed(Lane::Poll);
+            self.approvals.push(PendingApproval {
+                request_id: r.id.clone(),
+                tool: r.tool.clone(),
+                agent_id: String::new(),
+                params: r.target.clone(),
+                created_at: Some(r.asked),
+            });
+            self.add_message(
+                MessageRole::System,
+                format!(
+                    "工具「{}」请求权限执行（参数: {}）\n按 y=允许本次 · a=允许本次（总是待支持） · n=拒绝（Esc 拒绝）",
+                    r.tool,
+                    grid::clip(&r.target, 160)
+                ),
+            );
+            self.add_log("INFO", format!("权限审批待决议: {} ({})", r.tool, r.id));
         }
-        // 节拍门控发起新查询（1.5s 相位由 L4 调度表 Beat::Approvals 给出）
-        if !due {
-            return;
-        }
-        let gw = self.gateway.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let list = gw.list_pending_approvals().await.map_err(|e| e.to_string());
-            let _ = tx.send(list);
-        });
-        self.approval_poll_rx = Some(rx);
     }
 
     /// 应用后台请求结果（按请求类型分派）。
@@ -595,53 +599,9 @@ impl App {
                     self.apply_grad_confirm(confirmed, res);
                 }
             }
-            PendingKind::Distill => {
-                if let PendingOutcome::Run(res) = outcome {
-                    self.apply_distill_result(res);
-                }
-            }
             PendingKind::TurnState => {
                 if let PendingOutcome::Turns(res) = outcome {
                     self.apply_turn_state(res);
-                }
-            }
-            PendingKind::CheckConnect {
-                kind,
-                prompt,
-                agent,
-                history,
-                gccp_answers,
-            } => {
-                match outcome {
-                    PendingOutcome::Connect(true) => {
-                        // 连接成功：继续执行真实请求（loading 由 start_pending 重新置位）
-                        log::info!(
-                            "apply_result: 连接检查通过，继续执行请求（kind={:?}）",
-                            kind
-                        );
-                        self.connected = true;
-                        self.start_pending(*kind, &prompt, agent, history, gccp_answers);
-                    }
-                    _ => {
-                        // 连接检查失败：若正在进行任务收尾（技能蒸馏），仍需结束任务流，
-                        // 否则会卡在 Executing 阶段——「技能沉淀」被跳过且无法继续对话。
-                        log::warn!("apply_result: 连接检查失败（kind={:?}）", kind);
-                        self.add_log("ERROR", "网关不可达：连接检查失败".to_string());
-                        if matches!(&*kind, PendingKind::Distill) {
-                            self.add_message(
-                                MessageRole::System,
-                                "网关不可达，技能蒸馏请求失败：本次任务已完成，但经验未能沉淀。"
-                                    .to_string(),
-                            );
-                            self.finish_task(false);
-                        } else {
-                            self.add_message(
-                                MessageRole::System,
-                                "Not connected to gateway. Run 'agentrt' to start the server."
-                                    .to_string(),
-                            );
-                        }
-                    }
                 }
             }
         }

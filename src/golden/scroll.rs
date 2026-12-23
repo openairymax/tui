@@ -37,7 +37,8 @@ fn wheel_modifiers_change_granularity() {
     assert_eq!(fx.app.wheel_lines(false, false), 3);
 }
 
-/// §6.3 #2：默认捕获鼠标（滚轮即滚动）；关闭后保留终端原生文本选择。
+/// X5（0.1.21）：鼠标默认捕获（点击/拖选/滚轮可用），Ctrl+M 可关闭以
+/// 回归终端原生文本选择。
 #[test]
 fn mouse_capture_defaults_on() {
     let mut fx = Fixture::new("scroll-mouse");
@@ -90,8 +91,15 @@ fn copy_toast_is_transient() {
     fx.app.toast("已复制代码块");
     let s = fx.draw();
     assert_has(&s, "✓ 已复制代码块");
-    assert!(!fx.app.toast_expire(t0 + Duration::from_millis(TOAST_TTL_MS)));
-    assert!(fx.app.toast_expire(t0 + Duration::from_millis(TOAST_TTL_MS + 1)));
+    // 入队时刻由 `toast()` 内部再取一次时钟，与 `t0` 存在同刻竞态；
+    // 边界两侧各留 100ms 余量，断言「TTL 前不清退、TTL 后清退」的语义，
+    // 不把判定押在两次时钟读取的先后上（虚拟化 runner 的时钟粒度不可控）。
+    assert!(!fx
+        .app
+        .toast_expire(t0 + Duration::from_millis(TOAST_TTL_MS - 100)));
+    assert!(fx
+        .app
+        .toast_expire(t0 + Duration::from_millis(TOAST_TTL_MS + 100)));
     let s = fx.draw();
     assert_lacks(&s, "已复制代码块");
 }

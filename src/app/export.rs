@@ -3,138 +3,126 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 会话转写导出（IS-17 / X7-01，r34）。
+// 线性文本导出（0.1.21 X7-01a）：把会话快照摊成无装饰的纯文本。
 //
-// alt-screen 占用终端自身回滚，会话历史只存在于消息表；表又有上限，
-// 超限从最旧淘汰。用户在长会话里需要一个不依赖终端行为的逃生通道，
-// 且导出内容必须与所见一致——故此处直接序列化落屏消息表，不做二次
-// 渲染、摘要或重排。
+// 读屏用户与管道消费（重定向、grep、二次加工）需要的是「谁说了什么」的
+// 线性序列，而不是带边框与色块的屏上排版。本模块只做一件事：逐条消息
+// 输出「角色> 正文」，多行正文续行缩进，控制字符经统一净化剥离；不写
+// ANSI、不画表格、不依赖终端宽度，因此同一会话在任何终端上导出同一份
+// 文本。
 //
-// 全文检索不在本模块：导出解决"带走"，检索解决"找回"。后者见
-// `app/search.rs`（IS-17 / X8-04），两者共用同一份角色标签。
+// 导出是只读旁路：不改会话状态、不触发 RPC；格式化与落盘分离，前者是
+// 纯函数（可在 golden 中逐字节断言），后者只在命令入口发生。
+
+use std::collections::VecDeque;
 
 use super::*;
-use std::collections::VecDeque;
-use std::fmt::Write as _;
-use std::path::PathBuf;
+use crate::engine::sanitize;
 
-/// 角色标签：与对话区同形，导出件与检索摘要共用（改文案只改一处）。
-pub(super) fn role_tag(role: MessageRole) -> &'static str {
+/// 一条消息的角色标签（线性文本的唯一词表，避免各处自造译名）。
+fn label(role: MessageRole) -> &'static str {
     match role {
-        MessageRole::User => "我",
-        MessageRole::Agent => "Airymax",
+        MessageRole::User => "用户",
+        MessageRole::Agent => "助手",
         MessageRole::System => "系统",
         MessageRole::ToolCall => "工具调用",
         MessageRole::ToolResult => "工具结果",
     }
 }
 
-/// 纯函数：消息表 → 纯文本。时间戳与条数取实参，便于用例断言字节。
-pub(super) fn render_transcript(messages: &VecDeque<ChatMessage>, stamp: &str) -> String {
-    let mut out = String::with_capacity(96 + messages.len() * 128);
-    let _ = writeln!(out, "# AirymaxRT 会话转写");
-    let _ = writeln!(out, "# 导出时间：{stamp}");
-    let _ = writeln!(out, "# 消息条数：{}", messages.len());
-    for m in messages {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[{}] {}", m.timestamp, role_tag(m.role));
-        let _ = writeln!(out, "{}", m.content);
+/// 多行正文续行缩进：让「角色> 」前缀只在首行出现一次。
+const INDENT: &str = "  ";
+
+/// 正文续行：首行随前缀，其余行缩进对齐；行尾空白与 CR 一并剥除。
+fn push_body(out: &mut String, body: &str) {
+    let clean = sanitize::strip(body);
+    let mut lines = clean.lines();
+    if let Some(first) = lines.next() {
+        out.push_str(first.trim_end());
+    }
+    for line in lines {
+        out.push('\n');
+        out.push_str(INDENT);
+        out.push_str(line.trim_end());
+    }
+}
+
+/// 会话快照 → 线性文本。空会话返回空串，调用方据此拒绝落盘。
+fn linear(msgs: &VecDeque<ChatMessage>) -> String {
+    let mut out = String::with_capacity(msgs.len() * 64);
+    for msg in msgs {
+        if msg.content.trim().is_empty() {
+            continue;
+        }
+        out.push_str(label(msg.role));
+        out.push_str("> ");
+        push_body(&mut out, &msg.content);
+        out.push('\n');
     }
     out
 }
 
-/// 目标路径：显式参数优先（支持 `~` 以外的绝对/相对路径），否则落到
-/// `$AIRY_HOME/exports/`——与 sessions.json 同根，卸载/备份一处即可带走。
-fn target_path(arg: &str, stamp: &str) -> PathBuf {
-    if !arg.is_empty() {
-        return PathBuf::from(arg);
-    }
-    let name = format!("agentrt-tui-{stamp}.txt");
-    crate::paths::airy_home_path(&["exports", name.as_str()])
-}
-
 impl App {
-    /// `/export [path]`：把当前会话写成纯文本。写入走同目录临时文件再
-    /// rename，半截文件不会被当成可读导出件。
-    pub(super) fn cmd_export(&mut self, arg: &str) {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        let path = target_path(arg.trim(), &stamp);
-        let body = render_transcript(&self.messages, &stamp);
-        let note = match write_atomic(&path, body.as_bytes()) {
-            Ok(()) => format!("会话已导出：{}（{} 字节）", path.display(), body.len()),
-            Err(e) => format!("导出失败：{}（{}）", path.display(), e),
-        };
-        self.add_message(MessageRole::System, note);
-    }
-}
-
-/// 落盘：建父目录 → 写 `.tmp-<pid>` → rename。失败不吞，原样回给调用方。
-fn write_atomic(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir)?;
+    /// `/export`：把当前会话写入日志目录下的线性文本文件（X7-01a）。
+    pub(super) fn cmd_export(&mut self) {
+        let text = linear(&self.messages);
+        if text.trim().is_empty() {
+            self.toast("会话为空，没有可导出的内容");
+            return;
+        }
+        let dir = crate::paths::log_dir();
+        let name = format!(
+            "session-{}.txt",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let path = dir.join(name);
+        let res = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text));
+        let shown = path.display().to_string();
+        match res {
+            Ok(()) => {
+                self.add_log("INFO", format!("会话文本已导出：{shown}"));
+                self.add_message(MessageRole::System, format!("会话文本已导出：{shown}"));
+                self.toast("会话文本已导出");
+            }
+            Err(e) => {
+                self.add_log("ERROR", format!("会话文本导出失败：{e}"));
+                self.add_message(MessageRole::System, format!("会话文本导出失败：{e}"));
+            }
         }
     }
-    let mut tmp = path.to_path_buf();
-    let name = format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("export"),
-        std::process::id()
-    );
-    tmp.set_file_name(name);
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn msg(role: MessageRole, content: &str, ts: &str) -> ChatMessage {
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
         ChatMessage {
             role,
             content: content.to_string(),
-            timestamp: ts.to_string(),
+            timestamp: "12:00:00".to_string(),
             id: 1,
-            turn: 0,
             original_bytes: content.len(),
         }
     }
 
+    /// 角色词表稳定，多行正文续行缩进且前缀只出现一次。
     #[test]
-    fn transcript_keeps_order_and_role_labels() {
-        let mut q = VecDeque::new();
-        q.push_back(msg(MessageRole::User, "你好", "10:00:01"));
-        q.push_back(msg(MessageRole::Agent, "在的", "10:00:02"));
-        let out = render_transcript(&q, "2026-12-12 10:00:03");
-        assert!(out.starts_with("# AirymaxRT 会话转写\n"), "{out}");
-        assert!(out.contains("# 消息条数：2"), "{out}");
-        assert!(
-            out.find("[10:00:01] 我").unwrap_or(usize::MAX)
-                < out.find("[10:00:02] Airymax").unwrap_or(0),
-            "导出顺序必须与落屏一致: {out}"
-        );
-        assert!(out.contains("你好") && out.contains("在的"), "{out}");
+    fn linear_keeps_roles_and_indent() {
+        let mut msgs = VecDeque::new();
+        msgs.push_back(msg(MessageRole::User, "第一行\n第二行"));
+        msgs.push_back(msg(MessageRole::Agent, "答复"));
+        let got = linear(&msgs);
+        assert_eq!(got, "用户> 第一行\n  第二行\n助手> 答复\n");
     }
 
+    /// 空消息不产出空行；控制字符被剥离，导出文本可直接进管道。
     #[test]
-    fn explicit_path_wins_over_default() {
-        assert_eq!(PathBuf::from("/tmp/a.txt"), target_path("/tmp/a.txt", "x"));
-    }
-
-    #[test]
-    fn write_is_atomic_and_leaves_no_temporary() {
-        let dir = std::env::temp_dir().join(format!("airy-export-{}", std::process::id()));
-        let path = dir.join("t.txt");
-        let _ = std::fs::remove_dir_all(&dir);
-        write_atomic(&path, b"hi").expect("write");
-        assert_eq!("hi", std::fs::read_to_string(&path).unwrap_or_default());
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
-            .unwrap_or_default();
-        assert_eq!(1, leftovers.len(), "临时文件未清: {leftovers:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn empty_and_control_are_dropped() {
+        let mut msgs = VecDeque::new();
+        msgs.push_back(msg(MessageRole::Agent, "   "));
+        msgs.push_back(msg(MessageRole::ToolResult, "a\u{0007}b"));
+        let got = linear(&msgs);
+        assert_eq!(got, "工具结果> ab\n");
     }
 }

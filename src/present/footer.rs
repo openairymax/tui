@@ -72,7 +72,7 @@ pub(super) fn render_shortcuts(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled("  ", Style::default()));
         spans.push(Span::styled("┃", Style::default().fg(style::primary())));
         spans.push(Span::styled(
-            "  控制  Ctrl+Z 暂停 · Ctrl+X 中止",
+            "  控制  Ctrl+X 中止 · Ctrl+O 全文",
             Style::default().fg(style::faint()),
         ));
     }
@@ -81,6 +81,15 @@ pub(super) fn render_shortcuts(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled("┃", Style::default().fg(style::primary())));
         spans.push(Span::styled(
             "  Ctrl+C 退出",
+            Style::default().fg(style::faint()),
+        ));
+    }
+    // 焦点指示（X5-01）：获焦控件恒可见——焦点被吞或不可见即视为缺陷。
+    if area.width >= 88 {
+        spans.push(Span::styled("  ", Style::default()));
+        spans.push(Span::styled("┃", Style::default().fg(style::primary())));
+        spans.push(Span::styled(
+            format!("  焦点 {} · Tab 切换", app.focus_name()),
             Style::default().fg(style::faint()),
         ));
     }

@@ -3,9 +3,9 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 对话与任务提交：输入分发、回合记录、流式与阻塞结果落盘。
+// 任务提交与状态机：输入分发、阻断态三选、终态落盘。
+// （普通对话回合与结果应用已拆至 chat.rs，见 O-106。）
 
-use super::context::HistoryPolicy;
 use super::*;
 
 impl App {
@@ -23,8 +23,8 @@ impl App {
 
     /// 切换任务控制状态并记录日志。
     ///
-    /// 人工中止（Ctrl+X）/ 暂停（Ctrl+Z）/ 恢复 / 自然完成都会经过此处，
-    /// 状态迁移是任务控制问题排查的关键节点。
+    /// 人工中止（Ctrl+X）与自然完成/复位都会经过此处，状态迁移是任务
+    /// 控制问题排查的关键节点；暂停不经此处，只由 `task_state` 事件驱动。
     pub(super) fn set_task_control(&mut self, to: TaskControl) {
         let from = self.task_control;
         if from != to {
@@ -34,13 +34,13 @@ impl App {
     }
 
     /// 任务集状态迁移（C-14-07）唯一入口：记录迁移轨迹，供事故复盘对账。
-    /// D-13：状态事实源只在服务端（task_state 事件 + agent.turns 断点），
-    /// 本地不再落盘第二份状态；重启恢复见 task_store.rs 的服务端查询。
+    /// D-13：阻断态迁移即落 `task_state.json`，跨进程重启后仍能三选。
     pub(super) fn set_task_state(&mut self, to: TaskState) {
         let from = self.task_state;
         if from != to {
             log::info!("task_state: {:?} -> {:?}（{}）", from, to, to.label());
             self.task_state = to;
+            self.save_task_state();
         }
     }
 
@@ -127,8 +127,6 @@ impl App {
             return false;
         }
         self.resume_token = r.resume_token.clone();
-        // N-7：暂停原话取 run_end.stop_reason（轮次账仅作量后缀）
-        let brief = super::stop::stop_brief(r);
         let token_hint = if self.resume_token.is_some() {
             "已保存续跑令牌。"
         } else {
@@ -139,7 +137,7 @@ impl App {
             MessageRole::System,
             format!(
                 "任务已暂停：{}。{}输入{}。",
-                brief,
+                stop_brief(r),
                 token_hint,
                 TaskState::choices()
             ),
@@ -154,33 +152,6 @@ impl App {
         self.add_message(
             MessageRole::System,
             format!("任务执行失败：{}。输入{}。", reason, TaskState::choices()),
-        );
-    }
-
-    /// D-12：下游重启/断流 → 可续跑暂停（不是失败）。
-    ///
-    /// 服务端在工具边界落盘，已完成步骤不会重跑；本地若已拿到令牌直接
-    /// 复用，否则「继续」改走 agent.turns 取回（见 resume_blocked_task）。
-    pub(super) fn enter_task_paused(
-        &mut self,
-        detail: &str,
-        retry_ms: u64,
-        token: Option<String>,
-    ) {
-        if token.is_some() {
-            self.resume_token = token;
-        }
-        let secs = retry_ms.max(200) as f64 / 1000.0;
-        let why: String = detail.lines().next().unwrap_or("").chars().take(120).collect();
-        self.set_task_state(TaskState::Paused);
-        self.add_message(
-            MessageRole::System,
-            format!(
-                "执行服务正在重启，本回合已暂停且未失败（完成的步骤不会重跑）。约 {:.1} 秒后输入{}。原因：{}",
-                secs,
-                TaskState::choices(),
-                why
-            ),
         );
     }
 
@@ -342,6 +313,12 @@ impl App {
             return Ok(());
         }
 
+        // /theme：查看或切换主题档位（命令不发送给 LLM）
+        if lower == "/theme" || lower.starts_with("/theme ") {
+            self.cmd_theme(&input);
+            return Ok(());
+        }
+
         // ── 本地命令（不发送给 LLM，纯前端即时响应）──
         if lower == "/help" {
             self.active_panel = ActivePanel::Help;
@@ -367,7 +344,7 @@ impl App {
         }
         // ── 会话管理（0.1.20 TUI 缺口②：删除/重命名/落盘，命令与快捷键同源）──
         if lower == "/sessions" {
-            let list = self.list_tabs();
+            let list = self.session_view().render_list();
             self.add_message(
                 MessageRole::System,
                 format!("会话列表（◂ 为当前）：\n{}\n/new 新建 · Alt+N 切换 · /rename 重命名 · /close 关闭", list),
@@ -385,16 +362,6 @@ impl App {
         if lower == "/rename" || lower.starts_with("/rename ") {
             // lower 已确认前 7 字节为 /rename（ASCII），原样取参数保留大小写
             self.rename_tab(input[7..].trim());
-            return Ok(());
-        }
-        if lower == "/export" || lower.starts_with("/export ") {
-            // 转写导出（IS-17 / X7-01）：lower 只用于判定，路径原样取保大小写。
-            self.cmd_export(input[7..].trim());
-            return Ok(());
-        }
-        if lower == "/find" || lower.starts_with("/find ") {
-            // 会话全文检索（IS-17 / X8-04）：lower 只用于判定，关键词原样取。
-            self.cmd_find(input[5..].trim());
             return Ok(());
         }
         if lower == "/memory" {
@@ -452,6 +419,11 @@ impl App {
             self.cmd_diag_export();
             return Ok(());
         }
+        if lower == "/export" {
+            // 会话线性文本导出（X7-01a）：读屏与管道消费的纯文本快照
+            self.cmd_export();
+            return Ok(());
+        }
         if lower == "/daemons" {
             self.cmd_daemons();
             return Ok(());
@@ -503,55 +475,22 @@ impl App {
             self.resume_token = None;
         }
 
-        // IS-24：单 pending 槽——在途回合未落定时再发请求会覆盖旧 pending，
-        // 旧回合的回复被静默丢弃，且新消息夹在旧回复之前造成串轮。此处统一
-        // 走插入队列（busy 期间按键路径同源），空闲后由主循环逐条提交。
-        if self.pending.is_some() {
-            self.queue_insert_chat(&input);
-            log::info!("submit_input: 在途回合未落定，输入转入插入队列");
-            return Ok(());
-        }
-
         // 记录输入历史（Alt+↑/↓ 浏览；去重，最新在后）
         self.push_history(&input);
 
         // 回合计时开始（结果消费时结算，回合分隔线展示 Worked for Ns）
         self.turn_started = Instant::now();
-        // 0.1.18 B1：轮次自增统一前移到 submit_input（此前在 chat_round）——
-        // 本轮全部记忆写入（user/assistant/task）共用同一轮号标注。
+        // 0.1.18 B1：轮次自增（会话标识与命令台账用；记忆写入已归运行侧）
         self.turn += 1;
 
         // Add user message
         self.add_message(MessageRole::User, input.clone());
 
         // 多会话：首条用户消息派生会话标题（tab 栏展示）
-        let ci = self.current_tab_index();
-        if self
-            .session_tabs
-            .get(ci)
-            .map(|t| t.title.is_empty())
-            .unwrap_or(false)
-        {
-            if let Some(tab) = self.session_tabs.get_mut(ci) {
-                tab.title = derive_session_title(&input);
-            }
-        }
-
-        // 用户输入由 run 侧按会话落库（TUI 只读，不重复写入）
+        self.seed_tab_title(&input);
 
         if input.eq_ignore_ascii_case("exit") {
             self.add_message(MessageRole::System, "Type Ctrl+C to quit.".to_string());
-            return Ok(());
-        }
-
-        // GCCP/GRAD 准备阶段显式退出：这些阶段的输入会被当成问题答案或
-        // 流程图反馈消费，必须有一条不经在途请求（Ctrl+X）的本地出口。
-        if matches!(
-            self.flow_phase,
-            FlowPhase::GccpRound(_) | FlowPhase::GccpClarify | FlowPhase::GradConfirm
-        ) && gccp::is_cancel_setup(&input)
-        {
-            self.abort_task_setup("已取消任务集准备，回到普通对话。");
             return Ok(());
         }
 
@@ -615,7 +554,7 @@ impl App {
     /// C-15：任务目标门禁（needs_intent）呈现——展示服务端裁决依据与缺失
     /// 槽位，随后进入 GCCP 目标确认。门禁由服务端判定，客户端不得以默认
     /// 答案绕过（r5d）；本方法不发起任何引擎/工具调用。
-    fn present_needs_intent(&mut self, intent: &serde_json::Value, input: &str) {
+    pub(super) fn present_needs_intent(&mut self, intent: &serde_json::Value, input: &str) {
         let message = intent
             .get("message")
             .and_then(|m| m.as_str())
@@ -669,340 +608,49 @@ impl App {
                 text.push_str(&format!("判据示例：{}。", shown.join("、")));
             }
         }
-        if self.task_mode {
-            text.push_str("请提出修改意见，在流程图中补充可验证的验收判据后重新确认。");
-            log::info!("needs_criteria 门禁：停留流程图确认阶段，等待修订判据");
-            self.set_flow_phase(FlowPhase::GradConfirm);
-        } else {
-            text.push_str("请说明期望的文件、命令或服务状态后重新提交。");
-            log::info!("needs_criteria 门禁：退回对话补充判据");
-            self.set_flow_phase(FlowPhase::Chat);
-        }
+        text.push_str("请说明期望的文件、命令或服务状态后重新提交。");
+        log::info!("apply_chat_result: needs_criteria 门禁，退回对话补充判据");
+        self.set_flow_phase(FlowPhase::Chat);
         self.add_message(MessageRole::System, text);
     }
 
-    /// 普通对话轮次：发送增强 prompt，并按 LLM 判定的模式切换任务流。
-    ///
-    /// 普通对话（未连接时先检查；已连接走流式 SSE 增量渲染，Claude 风格）。
-    /// 任务执行轮（flow_phase == Executing）走 agent 编排路径（非流式）。
-    pub(super) fn chat_round(&mut self, input: &str) -> Result<()> {
-        // §6.12 #5：记录请求发起时刻 LLM 后端的真实可达性。落定时若请求
-        // 仍成功且后端当时不可达，说明回复经降级路径完成。
-        self.fallback = self.health.is_down("llm");
-        // 构造增强 prompt：系统指令（LLM 判定任务集）+ 技能 + 记忆 + 项目上下文
-        let prompt = self.build_context_prompt(input);
-        // 完整对话历史（OpenAI messages 数组，末条为增强 prompt）：
-        // 0.1.18 B1 门控注入——普通对话轮仅在输入含指代信号时携带最近一轮
-        // 历史，否则只送本轮增强 prompt（修复上下文串轮）。
-        let history = self.build_history_messages(&prompt, input, HistoryPolicy::Gated);
-
-        if !self.connected {
-            self.dispatch_with_agent(
-                PendingKind::ChatRound {
-                    input: input.to_string(),
-                },
-                &prompt,
-                None,
-                history,
-                None,
-            );
-            return Ok(());
-        }
-
-        // 普通对话走流式：SSE 增量渲染（Claude 风格）；任务执行轮保持编排链路
-        let messages =
-            history.unwrap_or_else(|| serde_json::json!([{ "role": "user", "content": prompt }]));
-        self.start_stream_pending(
-            PendingKind::StreamRound {
-                input: input.to_string(),
-            },
-            Some(messages),
-            None,
-        );
-        Ok(())
-    }
-
-    /// 流式尾段落定（0.1.9 M5 W1 提取共用）：事件流结束后把瞬态渲染态
-    /// 落为正式消息——工具状态行 → ToolCall 消息、思考链 → 仅存内存副本
-    /// （0.1.18 B4：不再落 System 消息上屏、不再随记录落盘）、打字机占位清理。
-    /// 返回本轮流式错误（None = 正常；error 事件经 poll 已写入 stream_error）。
-    pub(super) fn settle_stream_tail(&mut self) -> Option<String> {
-        // 流式工具状态行 → 落为正式消息（先于最终回答；工具事件仅此一处可见）
-        for line in std::mem::take(&mut self.stream_tool_events) {
-            self.add_message(MessageRole::ToolCall, line);
-        }
-        // B3（V3.2）：流式期间剥出的控制面协议文本入 F3 诊断通道——用户面
-        // 零协议渲染，但判定过程可审计（诊断视图可读协议段）。
-        if !self.stream_sanitizer.protocol_buf.is_empty() {
-            let proto = std::mem::take(&mut self.stream_sanitizer.protocol_buf);
-            self.add_log("INFO", format!("流式协议段已剥离: {proto}"));
-        }
-        // 思考链（reasoning_content）：0.1.18 B4 起默认不上屏、不落长期记忆。
-        // 仅保留内存副本供思考链独立视图（Alt+E）按需取用，能力不丢失。
-        if !self.stream_reasoning.is_empty() {
-            self.last_reasoning = Some(std::mem::take(&mut self.stream_reasoning));
-        }
-        self.stream_reasoning_model.clear();
-        self.stream_reasoning_start = None;
-        // 流式结束：已渲染的 streaming_text 是流式占位，仅清理（防双写）
-        self.streaming_text.clear();
-        self.stream_error.take()
-    }
-
-    /// 应用流式对话轮的最终结果（流式结束后按普通对话相同逻辑处理）。
-    pub(super) fn apply_stream_result(&mut self, input: String, res: Result<RunResponse>) {
-        // 0.1.8：本轮收到 gateway 错误帧（llm_d 失败/不可达）→ 把 Ok(空)
-        // 转为 Err，复用 apply_chat_result 的失败呈现路径（System 一行摘要
-        // + 日志详情），原始 JSON 错误信封永不上屏。
-        let stream_err = self.settle_stream_tail();
-        let res = match (stream_err, res) {
-            // 预算暂停也会带错误帧：终态为 paused 时以续跑态为准，错误
-            // 文案只入日志，不能覆盖成失败卡片。
-            (Some(msg), Ok(r)) if r.status.as_deref() == Some("paused") => {
-                log::info!("流式错误帧归入暂停态：{}", msg);
-                Ok(r)
-            }
-            (Some(msg), Ok(_)) => Err(anyhow::anyhow!("{}", msg)),
-            (_, other) => other,
-        };
-        // 复用普通对话的结果应用逻辑（模式判定/技能/记忆/GCCP 入口）
-        self.apply_chat_result(input, res);
-    }
-
-    /// 应用普通对话轮的 LLM 结果（按 LLM 判定的模式切换任务流）。
-    pub(super) fn apply_chat_result(&mut self, input: String, res: Result<RunResponse>) {
-        // §6.12 #5：降级标记只消费一次；GCCP 早退分支也不会残留到下一轮。
-        let fallback = std::mem::take(&mut self.fallback);
-        match res {
-            Ok(response) => {
-                // GCCP 两段式交互第一段（P-A）：think.process 判定输入需要
-                // 澄清并挂起，回传问题集（gccp_need_interaction=1）。进入目标
-                // 澄清轮：暂存问题集与原始请求，展示问题引导作答；不按普通
-                // 回复处理（无 Agent 消息/记忆写入/模式判定——本轮无实质结果）。
-                if response.gccp_need_interaction && !response.gccp_questions.is_empty() {
-                    let qcount = response.gccp_questions.len();
-                    log::info!("apply_chat_result: GCCP 交互轮（{} 个澄清问题）", qcount);
-                    // 重发时保持与第一段一致的 prompt/history（同一任务上下文，
-                    // 引擎据此完成目标确认；此处重新构建，两轮间隔内记忆/技能
-                    // 状态稳定，产出等价上下文）。
-                    let prompt = self.build_context_prompt(&input);
-                    let history = self.build_history_messages(&prompt, &input, HistoryPolicy::Full);
-                    self.gccp_pending = Some(GccpPending {
-                        raw_input: input.clone(),
-                        prompt,
-                        history,
-                        questions: response.gccp_questions,
-                        answers: Default::default(),
-                    });
-                    self.set_flow_phase(FlowPhase::GccpClarify);
-                    self.add_message(
-                        MessageRole::System,
-                        format!(
-                            "需要回答 {} 个澄清问题后继续（逐行作答，输入「跳过」放弃本轮问答）",
-                            qcount
-                        ),
-                    );
-                    return;
-                }
-
-                // C-15：needs_intent 门禁（服务端裁决，零引擎/零工具调用）→
-                // 进入目标确认（GCCP），不得以默认值直接执行（r5d）。
-                if let Some(intent) = response.needs_intent.clone() {
-                    self.present_needs_intent(&intent, &input);
-                    return;
-                }
-
-                // C-17：needs_criteria 门禁（显式 task 但无可执行判据，零引擎/
-                // 零工具调用）→ 呈现判据要求并退回对话，不得无证据执行。
-                if let Some(nc) = response.needs_criteria.clone() {
-                    self.show_needs_crit(&nc);
-                    return;
-                }
-
-                self.acc_tokens(&response);
-                if let Some(c) = response.cost_usd {
-                    self.cost += c;
-                }
-
-                // C-14-07：预算暂停是终态而非普通回复——不再做正文净化、
-                // 模式判定与记忆落盘，直接进入暂停三选（含失败步骤可查）。
-                if self.observe_run_end(&response) {
-                    return;
-                }
-
-                // B3：结构化净化——模式判定保留（协议判定能力不回归），前导
-                // 元话语/标记/未识别残留全部剥离进 protocol，正文零协议污染。
-                let sanitized = sanitize_reply(&response.response);
-                let mode = sanitized.mode;
-                let cleaned = sanitized.body;
-                if !sanitized.protocol.is_empty() {
-                    self.add_log("INFO", format!("协议段已剥离: {}", sanitized.protocol));
-                }
-
-                // 双思考轨迹（GCCP+GRAD）→ 折叠为一行计划摘要，先于工具轨迹展示。
-                // 乔布斯式克制：完整 DAG（节点目标/依赖/成本）不下屏，仅给
-                // 「N 节点计划 + 首目标」提示，细节见 F3 日志。
-                if let Some(th) = &response.thinking {
-                    if let Some(summary) = format_thinking_summary(th) {
-                        self.add_message(MessageRole::System, summary);
-                    }
-                }
-
-                // Agent 工具调用轨迹 → 展示为「工具调用/结果」消息（先于最终回答）
-                // 乔布斯式克制：大任务集一次可能 10+ 次工具调用，全部上屏会淹没对话，
-                // 仅展示前 MAX_VISIBLE_TOOL_TRACES 条，其余折叠为一行摘要（全量见 F3 日志）。
-                // 过程化（2026-08-17）：只展示动作名与成败，不暴露参数与结果内容。
-                if let Some(trace) = &response.tool_trace {
-                    // 批次五：全量轨迹存量，/trace 面板按需查看参数与结果
-                    // 明细；对话区仍维持下面的克制展示策略。
-                    self.last_tool_trace = trace.clone();
-                    const MAX_VISIBLE_TOOL_TRACES: usize = 4;
-                    let total = trace.len();
-                    let show = total.min(MAX_VISIBLE_TOOL_TRACES);
-                    for t in trace.iter().take(show) {
-                        let ok = t.ok.unwrap_or(0) != 0;
-                        // D-11：以真实 tool_id + 参数摘要上屏（未登记工具
-                        // 由 toolcat 标注后照常显示，不做白名单隐藏）。
-                        self.add_message(
-                            MessageRole::ToolCall,
-                            crate::app::toolcat::event_line(&t.tool, &t.arguments, ok),
-                        );
-                        // 结果正文入对话历史（0.1.20 TUI 缺口③）：此前成功结果
-                        // 整体丢弃、失败只留 120 字符——用户回看对话时工具做了
-                        // 什么"看不见"，正是社区反馈"Agent 调用工具总是出错却
-                        // 不知错在哪"的直接来源。克制度由既有机制保证：
-                        // add_message_at 的 64KiB 预算折叠 + 渲染层单行预览，
-                        // 展开走 /trace 面板与折叠尾提示。
-                        if !t.result.trim().is_empty() {
-                            self.add_message(MessageRole::ToolResult, t.result.clone());
-                        }
-                    }
-                    if total > show {
-                        self.add_message(
-                            MessageRole::System,
-                            format!(
-                                "… 另有 {} 次工具调用已折叠（共 {} 次，全量见 F3 日志）",
-                                total - show,
-                                total
-                            ),
-                        );
-                    }
-                }
-
-                // 空回复占位（2026-08-17）：模型未产生文本回复（thinking 模型
-                // 可能只输出 reasoning_content，或 provider 异常）时给出明确提示，
-                // 避免对话中出现"空返回"却无任何说明。
-                if cleaned.trim().is_empty() {
-                    self.add_message(
-                        MessageRole::Agent,
-                        "（未产生回复：模型可能仅生成了思考内容，请重试）".to_string(),
-                    );
-                } else {
-                    // §6.12 #5：降级路径完成的回复附角标（记忆只存正文，
-                    // 角标是瞬时呈现态，不得污染长期记忆）。
-                    let body = if fallback {
-                        format!("{}\n\n· via fallback", cleaned)
-                    } else {
-                        cleaned.clone()
-                    };
-                    self.add_message(MessageRole::Agent, body);
-                    // 助手回复由 run 侧按会话落库并剥离思考链；空回复不入库。
-                }
-
-                // C-17：判据复核结果上屏（通过给条数，未通过给逐项差异）。
-                self.show_verify(&response);
-                // C-15：阶段切换以服务端 run_start.mode 为唯一事实源；正文
-                // [MODE:*] 标记降级为提示（D-13），只记日志不驱动阶段。
-                if mode != ModeMarker::Chat {
-                    log::info!("apply_chat_result: 正文模式标记（提示，不驱动阶段）: {:?}", mode);
-                }
-                // C-15：任务身份/裁决依据/规划降级只入日志（对话区克制展示；
-                // 降级提示已由工具通道 plan_unavailable 行呈现）
-                if response.task_id.is_some() || response.plan_unavailable.is_some() {
-                    log::info!(
-                        "apply_chat_result: task={:?} plan={:?} mode_reason={:?} plan_unavailable={:?}",
-                        response.task_id,
-                        response.plan_id,
-                        response.mode_reason,
-                        response.plan_unavailable
-                    );
-                }
-                match response.mode.as_deref() {
-                    Some("task") => {
-                        log::info!("apply_chat_result: 服务端裁决 task，进入执行");
-                        self.task_mode = true;
-                        self.set_flow_phase(FlowPhase::Executing);
-                    }
-                    Some("chat") => {
-                        self.task_mode = false;
-                        self.set_flow_phase(FlowPhase::Chat);
-                    }
-                    _ => {
-                        // 旧引擎/非统一入口无裁决字段：阶段保持不变
-                        log::debug!(
-                            "apply_chat_result: 无服务端模式裁决，阶段保持 {:?}",
-                            self.flow_phase
-                        );
-                    }
-                }
-
-                // C-17：完成只认证据——判据复核通过或服务端 task_state=completed；
-                // 正文 [TASK:DONE] 与「本轮 rc=0」都不再单独构成完成。
-                let verified = response
-                    .verification
-                    .as_ref()
-                    .and_then(|v| v.get("ok"))
-                    .and_then(|x| x.as_bool())
-                    == Some(true);
-                if self.flow_phase == FlowPhase::Executing
-                    && (verified || self.task_state == TaskState::Completed)
-                {
-                    self.complete_task();
-                }
-            }
-            Err(e) => {
-                // D-12：下游重启窗口不是失败——不弹失败卡，直接可续跑暂停。
-                if let Some(u) = e.downcast_ref::<crate::client::Unavailable>() {
-                    let detail = u.detail.clone();
-                    let retry = u.retry_ms;
-                    let token = u.token.clone();
-                    self.enter_task_paused(&detail, retry, token);
-                    return;
-                }
-                // §6.12 #4：可行动错误卡片——人话成因 + 修复命令 + 原始错误折叠，
-                // 裸错误串不再原样直达用户面。
-                self.fail_card(&e);
-                // C-14-07：任务上下文中的非零终态必须落到 Failed 并给出
-                // 三选，禁止界面静默停留在「执行中」。
-                if self.task_mode || self.flow_phase == FlowPhase::Executing {
-                    let why: String = e
-                        .to_string()
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(80)
-                        .collect();
-                    self.enter_task_failure(&why);
-                }
-            }
-        }
-    }
 }
 
 /// D-12：从 agent.turns 应答中取最近一条 paused 回合的续跑令牌。
 ///
 /// 纯函数（不读 App 状态），便于直测；令牌缺失或为空都按「不可续跑」处理，
 /// 由调用方给出重新下发的提示。
-pub(super) fn paused_token(value: &serde_json::Value) -> Option<String> {
+fn paused_token(value: &serde_json::Value) -> Option<String> {
     value
         .get("turns")?
         .as_array()?
         .iter()
         .find(|t| t.get("state").and_then(|s| s.as_str()) == Some("paused"))?
-        .get("resume_token")?
+        .get("token")?
         .as_str()
         .map(str::to_string)
+}
+
+/// N-7：暂停原因的原话。事实源是 run_end.stop_reason（与 rounds_used /
+/// rounds_limit 同源）；旧引擎不带该键时按轮次预算兜底，措辞与 0.1.20 一致。
+fn stop_brief(r: &RunResponse) -> String {
+    use agentrt_rs::run_stream::gen as g;
+    let used = match (r.rounds_used, r.rounds_limit) {
+        (Some(u), Some(l)) if l > 0 => format!("工具轮次 {u}/{l}"),
+        (Some(u), _) => format!("已用工具轮次 {u}"),
+        _ => String::new(),
+    };
+    let head = match r.stop_reason.as_deref() {
+        Some(g::AIRY_RS_STOP_ROUNDS) => "工具轮次到达显式上限",
+        Some(g::AIRY_RS_REASON_BUDGET) => "token 预算已用尽",
+        Some(g::AIRY_RS_STOP_CANCELLED) => "本轮已被取消",
+        _ => "工具轮次预算耗尽",
+    };
+    if used.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head}（{used}）")
+    }
 }
 
 /// C-17：未验证终态的判据摘要（最多 3 条，超出的以「等 N 项」收口）。
@@ -1040,40 +688,51 @@ fn verify_brief(v: Option<&serde_json::Value>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{paused_token, verify_brief};
+    use super::{paused_token, stop_brief, verify_brief};
+    use crate::client::RunResponse;
+    use agentrt_rs::run_stream::gen;
     use serde_json::json;
+
+    /// N-7：暂停说明以 stop_reason 为准，轮次只作用量后缀；旧引擎缺键时
+    /// 仍按 0.1.20 的轮次预算措辞兜底。
+    #[test]
+    fn stop_brief_follows_reason() {
+        let mut r = RunResponse {
+            rounds_used: Some(8),
+            rounds_limit: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(stop_brief(&r), "工具轮次预算耗尽（工具轮次 8/8）");
+
+        r.stop_reason = Some(gen::AIRY_RS_STOP_ROUNDS.to_string());
+        assert_eq!(stop_brief(&r), "工具轮次到达显式上限（工具轮次 8/8）");
+
+        r.stop_reason = Some(gen::AIRY_RS_REASON_BUDGET.to_string());
+        assert_eq!(stop_brief(&r), "token 预算已用尽（工具轮次 8/8）");
+
+        r.rounds_limit = Some(0);
+        r.stop_reason = Some(gen::AIRY_RS_STOP_CANCELLED.to_string());
+        assert_eq!(stop_brief(&r), "本轮已被取消（已用工具轮次 8）");
+    }
 
     #[test]
     fn paused_token_picks_first_paused_turn() {
         let v = json!({"count": 3, "turns": [
-            {"turn_id": "a", "state": "running", "resume_token": "run"},
-            {"turn_id": "b", "state": "paused", "resume_token": "tok-1"},
-            {"turn_id": "c", "state": "paused", "resume_token": "tok-2"},
+            {"turn_id": "a", "state": "running", "token": "run"},
+            {"turn_id": "b", "state": "paused", "token": "tok-1"},
+            {"turn_id": "c", "state": "paused", "token": "tok-2"},
         ]});
         assert_eq!(paused_token(&v).as_deref(), Some("tok-1"));
-    }
-
-    #[test]
-    fn paused_token_ignores_legacy_token_key() {
-        // 契约锁定：daemon 的 agent.turns 只写 resume_token；
-        // 旧键 token 不再是有效令牌来源，防止键名回归。
-        let v = json!({"turns": [
-            {"turn_id": "b", "state": "paused", "token": "tok-1"},
-        ]});
-        assert_eq!(paused_token(&v), None);
     }
 
     #[test]
     fn paused_token_ignores_missing_or_empty() {
         assert_eq!(paused_token(&json!({"turns": []})), None);
         assert_eq!(
-            paused_token(&json!({"turns": [{"state": "running", "resume_token": "x"}]})),
+            paused_token(&json!({"turns": [{"state": "running", "token": "x"}]})),
             None
         );
-        assert_eq!(
-            paused_token(&json!({"turns": [{"state": "paused"}]})),
-            None
-        );
+        assert_eq!(paused_token(&json!({"turns": [{"state": "paused"}]})), None);
         assert_eq!(paused_token(&json!({})), None);
     }
 

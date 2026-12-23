@@ -17,7 +17,7 @@
 mod footer;
 mod hero;
 mod input;
-mod overlay;
+pub(crate) mod overlay;
 
 use footer::render_shortcuts;
 use hero::{render_hero, render_tab_bar};
@@ -29,6 +29,7 @@ use overlay::render_toasts;
 
 use crate::app::{ActivePanel, App};
 use crate::budget;
+use crate::engine::grid;
 use crate::engine::layout;
 use crate::panels;
 use crate::style;
@@ -37,17 +38,29 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Paragraph},
+    widgets::{Block, Paragraph, Widget},
     Frame,
 };
-use unicode_width::UnicodeWidthStr;
+
+/// 焦点遮罩入口（X2-22b）：把区域内已有单元格整体降一档。
+///
+/// 全屏视图内同一时刻只有一个区域获焦，获焦浮层打开时由调用方压暗其
+/// 下层，使高对比区域唯一；降亮规则集中在 `overlay::scrim`，此处只做
+/// 模块边界的可见性收敛，不让呈现层各自手写修饰符。
+pub(crate) fn dim(f: &mut Frame, area: Rect) {
+    overlay::scrim(f.buffer_mut(), area);
+}
 
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
-
-    // 命中表随帧重建（0.1.21 IS-16）：本帧没画出来的控件不该继续响应点击，
-    // 因此清空必须在任何早退分支（向导接管、尺寸不足）之前完成。
-    app.hits.clear();
+    // 命中几何每帧重建（X5-07a）：早退路径（向导/过小/会话视图）不留旧快照，
+    // 否则下一帧的点击会打到已经不存在的分区。
+    app.shell = crate::engine::hit::Shell::default();
+    // 正文落格同理：卡片/链接几何只对刚渲染的那一帧有效，早退或换面板
+    // 后不得残留（否则点击会命中已经不存在的卡/链）。
+    app.card_rows.clear();
+    app.link_rows.clear();
+    app.board_rows = None;
 
     // 0.1.8：整屏先铺主题背景。此前各面板仅给自身控件设 bg，chat 正文区
     // 等未显式着色的区域透出**终端默认背景**——终端配色与主题不符时
@@ -69,6 +82,13 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // 提示，而非让分区在窄屏上崩坏；46 列同时是窄布局断点。
     if area.width < budget::MIN_TERM_COLS || area.height < budget::MIN_TERM_ROWS {
         render_too_small(f, area);
+        return;
+    }
+
+    // 全量会话视图（X8-04a）：Ctrl+O 打开后整屏接管，输入面与状态条让行，
+    // 只保留键位提示、正文与滚动位置；关闭即回到原视口。
+    if app.transcript_open {
+        panels::transcript::render(f, area, app);
         return;
     }
 
@@ -112,7 +132,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let hero_area = main_layout[plan.slots.status];
     let hero_split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(budget::SHELL_STATUS_TEXT_ROWS),
+            Constraint::Length(budget::SHELL_STATUS_RULE_ROWS),
+        ])
         .split(hero_area);
     render_hero(f, hero_split[0], app);
     // 状态条下方主色细分隔线：1 行内容与主内容区视觉分层（Claude Code
@@ -128,13 +151,15 @@ pub fn render(f: &mut Frame, app: &mut App) {
         render_degraded(f, main_layout[at], app);
     }
     let main_area = main_layout[plan.slots.main];
+    // 会话呈现一律走只读快照（X1-26a），不再直呼 App 的会话访问器
+    let view = app.session_view();
     // 多会话 tab 栏（Chat 面板顶部一行；仅存在多会话时渲染）
-    if app.active_panel == ActivePanel::Chat && app.tab_count() > 1 {
+    if app.active_panel == ActivePanel::Chat && view.tab_count() > 1 {
         let tab_layout = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(main_area);
-        render_tab_bar(f, tab_layout[0], app);
+        render_tab_bar(f, tab_layout[0], &view);
         panels::chat::render(f, tab_layout[1], app);
     } else {
         match app.active_panel {
@@ -155,10 +180,15 @@ pub fn render(f: &mut Frame, app: &mut App) {
             ActivePanel::SelfHost => panels::selfhost::render(f, main_area, app),
         }
     }
+    // 遮罩（X2-19a）：存在未决议审批时压暗主区背景，让审批提示成为视觉
+    // 焦点；输入栏与提示条不在遮罩范围，保持可读可操作。
+    if has_approval {
+        overlay::scrim(f.buffer_mut(), main_area);
+    }
     // 回放骨架行（0.1.19 §6.1 #2）：会话恢复期间主区不空白，右下角常显
     // 进度；计数由 100ms 回放泵节流推进。
-    if app.replay_left() > 0 {
-        render_replay(f, main_area, app);
+    if view.replay_left() > 0 {
+        render_replay(f, main_area, view.replay_left());
     }
     if let Some(at) = plan.slots.approval {
         render_approval_banner(f, main_layout[at], app);
@@ -171,6 +201,21 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
     render_input_bar(f, main_layout[plan.slots.input], app);
     render_shortcuts(f, main_layout[plan.slots.shortcuts], app);
+    // 落格事实回写（X5-07a）：命中测试读这一份，不另行推算分区。
+    app.shell = crate::engine::hit::Shell {
+        main: cell(main_area),
+        approval: plan
+            .slots
+            .approval
+            .map(|at| cell(main_layout[at])),
+        input: cell(main_layout[plan.slots.input]),
+        shortcuts: cell(main_layout[plan.slots.shortcuts]),
+    };
+}
+
+/// 呈现层矩形 → 命中层矩形（唯一换算式）。
+fn cell(r: Rect) -> crate::engine::hit::Area {
+    crate::engine::hit::Area::new(r.x, r.y, r.width, r.height)
 }
 
 /// 终端过小提示（TUI 方案 §6.9 #1）：布局不崩坏，给出可执行的恢复路径。
@@ -215,22 +260,14 @@ fn render_too_small(f: &mut Frame, area: Rect) {
 }
 
 /// 回放进度行（TUI 方案 §6.1 #2）：主区右下角常显剩余条数。
-fn render_replay(f: &mut Frame, area: Rect, app: &App) {
-    if area.height == 0 {
-        return;
-    }
-    let text = format!(" 回放中 · {} 条 ", app.replay_left());
-    let w = (UnicodeWidthStr::width(text.as_str()) as u16).min(area.width);
-    let row = Rect {
-        x: area.right().saturating_sub(w),
-        y: area.bottom().saturating_sub(1),
-        width: w,
-        height: 1,
-    };
-    f.render_widget(
+fn render_replay(f: &mut Frame, area: Rect, left: usize) {
+    let text = format!(" 回放中 · {} 条 ", left);
+    let w = (grid::width(text.as_str()) as u16).min(area.width);
+    // 浮层合成（X2-18a）：贴右下角并由视口裁剪兜底，窄屏不写越界列。
+    overlay::compose_bottom_right(f.buffer_mut(), area, w, 1, |buf, rect| {
         Paragraph::new(text)
             .alignment(Alignment::Right)
-            .style(Style::default().fg(style::faint()).bg(style::surface())),
-        row,
-    );
+            .style(Style::default().fg(style::faint()).bg(style::surface()))
+            .render(rect, buf);
+    });
 }

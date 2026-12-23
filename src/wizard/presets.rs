@@ -21,7 +21,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "deepseek",
         label: "DeepSeek",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://api.deepseek.com",
         models: &["deepseek-flash"],
     },
@@ -29,7 +29,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "openai",
         label: "OpenAI",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://api.openai.com/v1",
         models: &["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o3-mini"],
     },
@@ -37,7 +37,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "glm",
         label: "智谱 GLM",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://open.bigmodel.cn/api/paas/v4",
         models: &["GLM-4.7-Flash", "GLM-4.7", "GLM-4-Plus"],
     },
@@ -45,7 +45,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "qwen",
         label: "通义千问",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         models: &["qwen-max", "qwen-plus", "qwen-turbo", "qwen3-flash"],
     },
@@ -53,7 +53,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "kimi",
         label: "Kimi / Moonshot",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://api.moonshot.cn/v1",
         models: &["moonshot-v1-32k", "moonshot-v1-8k"],
     },
@@ -61,7 +61,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "siliconflow",
         label: "硅基流动",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://api.siliconflow.cn/v1",
         models: &["deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-235B-A22B"],
     },
@@ -69,7 +69,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "spark",
         label: "讯飞星火",
         mode: "api",
-        api_format: "chat",
+        api_format: "openai",
         base_url: "https://spark-api-open.xf-yun.com/v1",
         models: &["spark-4.0", "spark-lite"],
     },
@@ -77,16 +77,16 @@ pub(crate) const PRESETS: &[Preset] = &[
         id: "anthropic",
         label: "Anthropic",
         mode: "api",
-        api_format: "messages",
-        base_url: "https://api.anthropic.com/v1",
+        api_format: "anthropic",
+        base_url: "https://api.anthropic.com",
         models: &["claude-sonnet-4-20250514", "claude-haiku-4-5-20251001"],
     },
     Preset {
         id: "local",
-        label: "本地模型 (Ollama/vLLM)",
+        label: "本地模型 (Ollama)",
         mode: "local",
-        api_format: "local",
-        base_url: "http://localhost:11434/v1",
+        api_format: "openai",
+        base_url: crate::endpoints::OLLAMA_URL,
         models: &["llama3.1:8b", "qwen2.5:7b", "deepseek-r1:7b"],
     },
 ];
@@ -107,7 +107,13 @@ pub(crate) fn preset_text(p: &Preset, src: PresetSource) -> &'static str {
         PresetSource::Mode => p.mode,
         PresetSource::ApiFormat => p.api_format,
         PresetSource::Label => p.label,
-        PresetSource::BaseUrl => p.base_url,
+        PresetSource::BaseUrl => {
+            if p.id == "local" {
+                crate::endpoints::ollama_url()
+            } else {
+                p.base_url
+            }
+        }
         PresetSource::Model => p.models[0],
     }
 }
@@ -172,7 +178,7 @@ mod tests {
     fn preset_index_drives_tab_cycle() {
         let last = PRESETS.len() - 1;
         assert_eq!(preset_index("deepseek"), Some(0));
-        assert_eq!(preset_index("本地模型 (Ollama/vLLM)"), Some(last));
+        assert_eq!(preset_index("本地模型 (Ollama)"), Some(last));
         assert_eq!(preset_index("未收录的提供商"), None);
         let next = preset_index("qwen").map(|i| PRESETS[(i + 1) % PRESETS.len()].id);
         assert_eq!(next, Some("kimi"));
@@ -182,7 +188,7 @@ mod tests {
     fn preset_text_covers_all_sources() {
         let p = preset_by("openai");
         assert_eq!(preset_text(p, PresetSource::Mode), "api");
-        assert_eq!(preset_text(p, PresetSource::ApiFormat), "chat");
+        assert_eq!(preset_text(p, PresetSource::ApiFormat), "openai");
         assert_eq!(preset_text(p, PresetSource::Label), "OpenAI");
         assert_eq!(
             preset_text(p, PresetSource::BaseUrl),

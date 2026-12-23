@@ -23,9 +23,8 @@
 // "\n… [truncated: N bytes total] …\n"，按 UTF-8 字节安全截断，并记
 // originalBytes 供增量合并前缀对齐。
 //
-// 未接线常量在对应机制落地前暂无消费点；集中登记是 §5.3 的明确要求，
-// 故本模块允许 dead_code，但不得借此放入无界或演示性常量。
-#![allow(dead_code)]
+// 未接线常量在对应机制落地前暂无消费点；集中登记是 §5.3 的明确要求。
+// 不做模块级 allow：未消费常量逐个标注，确保“新增死常量”可见。
 
 // ── 渲染 / 帧 ────────────────────────────────────────────────────────────
 
@@ -41,6 +40,12 @@ pub(crate) const FIRST_FRAME_BUDGET_MS: u64 = 100;
 pub(crate) const LEADER_HINT_DELAY_MS: u64 = 500;
 /// 终端能力探测窗口（ms，§5.5 #1）：OSC11/DEC2031 应答等待上限，与首帧并发。
 pub(crate) const CAP_PROBE_TIMEOUT_MS: u64 = 250;
+
+/// `--resume` 等待记忆水合的上限（毫秒）。
+///
+/// 启动期镜像为空，恢复动作必须等水合完成；但网关/守护不可用时不能
+/// 无限等待——到点用现有镜像兜底执行，并把实际恢复条数如实上报。
+pub(crate) const RESUME_WAIT_MS: u64 = 8_000;
 
 // ── 外壳行高（TUI 方案 §4.2 布局计划）────────────────────────────────────
 
@@ -95,17 +100,13 @@ pub(crate) const WIDTH_CACHE_SIZE: usize = 512;
 pub(crate) const MAX_OSC52_ENCODED_LENGTH: usize = 100_000;
 /// 事件去重键上限（§6.10 #5）：防长会话内存爬坡。
 pub(crate) const MAX_DEDUPE_KEYS: usize = 256;
+/// 全文会话检索的命中行上限（X8-04b）：跳转表须有界，超出即截断。
+pub(crate) const MAX_SEARCH_HITS: usize = 4_096;
 
 // ── 队列 / 历史 ──────────────────────────────────────────────────────────
 
 /// 视口外保留回合摘要数（§6.10 #3）。
 pub(crate) const RETAINED_TURNS_LIMIT: usize = 8;
-/// 已关闭问询单 id 记忆上限（防重复弹窗内存增长）。
-pub(crate) const MAX_CLOSED_QUESTIONNAIRE_IDS: usize = 128;
-/// 多 agent 嵌套深度钳位（§5.2 机制 #9）：防渲染环。
-pub(crate) const MAX_PARENT_DEPTH: usize = 32;
-/// 子代理历史注入条数上限（§6.4 #4 历史 recall 供数）。
-pub(crate) const CHILD_HISTORY_LIMIT: usize = 200;
 /// 同屏活跃 toast 上限（§6.3 #4）。
 pub(crate) const MAX_ACTIVE_TOASTS: usize = 3;
 /// toast 存活时长（ms，§6.3 #4）：到点自动消失。
@@ -164,6 +165,9 @@ pub(crate) const MEM_HIT_CLIP_CHARS: usize = 160;
 pub(crate) const IDLE_WAIT_MS: u64 = 250;
 /// 单帧时间预算（μs）：超限置降级态（engine/sched）。
 pub(crate) const FRAME_BUDGET_US: u64 = 8_000;
+/// 长历史稳态帧 p95 上限（μs，X2-27b / §23.9 #10）：5k 行量级历史下
+/// 逐帧绘制耗时的统计上界，高于单帧即时预算以容纳偶发尖峰。
+pub(crate) const FRAME_P95_BUDGET_US: u64 = 16_000;
 /// 待办帧队列上限（engine/sched 背压）。
 pub(crate) const FRAME_QUEUE_CAP: usize = 64;
 /// 帧率上限（engine/sched，`AIRY_TUI_MAX_FPS` 收敛上界）。
@@ -172,6 +176,10 @@ pub(crate) const MAX_FPS: u32 = 240;
 pub(crate) const COMPOSE_CACHE_ENTRIES: usize = 256;
 /// 解析缓存字节上限（engine/cache）。
 pub(crate) const COMPOSE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// 代码块渲染缓存条目上限（markdown/code）。
+pub(crate) const CODE_CACHE_ENTRIES: usize = 64;
+/// 代码块渲染缓存字节上限（markdown/code）。
+pub(crate) const CODE_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// 事件流单屏物化行数（panels/events）。
 pub(crate) const MAX_EVENT_ROWS: usize = 256;
 /// 看板单屏物化行数（panels/board）。
@@ -195,10 +203,8 @@ const _: () = {
     assert!(WIDTH_CACHE_SIZE > 0);
     assert!(MAX_OSC52_ENCODED_LENGTH > 0);
     assert!(MAX_DEDUPE_KEYS > 0);
+    assert!(MAX_SEARCH_HITS > 0);
     assert!(RETAINED_TURNS_LIMIT > 0);
-    assert!(MAX_CLOSED_QUESTIONNAIRE_IDS > 0);
-    assert!(MAX_PARENT_DEPTH > 0);
-    assert!(CHILD_HISTORY_LIMIT > 0);
     assert!(MAX_ACTIVE_TOASTS > 0);
     assert!(TOAST_TTL_MS > 0);
     assert!(MAX_OUTPUT_CHARACTERS > 0);
@@ -215,10 +221,13 @@ const _: () = {
     assert!(DEGRADED_BANNER_COOLDOWN_MS > 0);
     assert!(IDLE_WAIT_MS > 0);
     assert!(FRAME_BUDGET_US > 0);
+    assert!(FRAME_P95_BUDGET_US >= FRAME_BUDGET_US);
     assert!(FRAME_QUEUE_CAP > 0);
     assert!(MAX_FPS > 0);
     assert!(COMPOSE_CACHE_ENTRIES > 0);
     assert!(COMPOSE_CACHE_BYTES > 0);
+    assert!(CODE_CACHE_ENTRIES > 0);
+    assert!(CODE_CACHE_BYTES > 0);
     assert!(MAX_EVENT_ROWS > 0);
     assert!(MAX_BOARD_ROWS > 0);
     assert!(MAX_CHAT_MESSAGES > 0);
@@ -248,10 +257,9 @@ const _: () = {
     assert!(MAX_PROJECTED_TURNS >= MAX_INITIAL_TURNS);
     assert!(MAX_PROJECTED_TURNS > RETAINED_TURNS_LIMIT);
 
-    // 输入输出界：粘贴折叠 ≤ 工具文本 ≤ 输出，会话保留须容纳历史注入窗口。
+    // 输入输出界：粘贴折叠 ≤ 工具文本 ≤ 输出。
     assert!(MAX_PASTE_FOLD_BYTES <= MAX_TOOL_TEXT_BYTES);
     assert!(MAX_TOOL_TEXT_BYTES <= MAX_OUTPUT_CHARACTERS);
-    assert!(MAX_CHAT_MESSAGES >= CHILD_HISTORY_LIMIT);
 
     // 缓存与队列界：去重键表不得大于解析缓存条目上限，行数层级须单调。
     assert!(MAX_DEDUPE_KEYS <= COMPOSE_CACHE_ENTRIES);

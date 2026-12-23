@@ -169,12 +169,8 @@ fn model_table_lines() -> Vec<Line<'static>> {
             _ => "API",
         };
         let fmt_zh = match r.api_format.as_str() {
-            "messages" => "Anthropic Messages",
-            "local" => "本地推理",
-            "chat" => "OpenAI 兼容",
-            // 兼容旧配置里未迁移的写法，避免显示误标
-            "anthropic" => "Anthropic Messages",
-            _ => "OpenAI 兼容",
+            "anthropic" => "Anthropic",
+            _ => "OpenAI",
         };
         let key_set = if r.api_key_env.is_empty() {
             "本地免 Key".to_string()
@@ -410,6 +406,7 @@ fn host_env_lines() -> Vec<Line<'static>> {
     let theme_mode = match style::ThemeMode::current() {
         style::ThemeMode::Dark => "深色（Dark）",
         style::ThemeMode::Light => "浅色（Light）",
+        style::ThemeMode::Contrast => "高对比（Contrast）",
     };
     let home = std::env::var("AIRY_HOME").unwrap_or_else(|_| "未设置".to_string());
 

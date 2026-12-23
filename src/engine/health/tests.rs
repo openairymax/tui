@@ -3,15 +3,12 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 降级态与可观测性投影的单测（0.1.21 拆分自 health.rs）。
-//
-// 全部时刻由用例注入，不读墙钟、不建连接：状态机、恢复冷却、
-// 错误聚合上界与脱敏诊断快照都可在单测里确定性重放。
+// health 模块单测：状态机迁移、横幅冷却、成因归类、聚合淘汰、时间线与
+// 诊断脱敏。全部用注入时刻重放，不读墙钟。
 
-use crate::budget::{MAX_ERROR_AGG_ENTRIES, MAX_HEALTH_PANEL_ITEMS};
-
-use super::diag::classify;
 use super::*;
+use crate::budget::{MAX_ERROR_AGG_ENTRIES, MAX_HEALTH_PANEL_ITEMS};
+use agentrt_rs::run_stream::gen;
 
 /// §6.12 #3/§6.13 #3 状态机侧：last_ok 单调时刻随探测更新，
 /// ok_age/down_age 按注入时刻投影，不下发墙钟。
@@ -67,6 +64,42 @@ fn classify_handles_daemon_chinese_digest() {
     let config = "no model configured: set $AIRY_CONFIG_DIR/model.yaml";
     assert_eq!(classify(config).code, "config");
     assert_eq!(classify("请求超时").code, "timeout");
+}
+
+#[test]
+fn wire_reason_covers_whole_vocabulary() {
+    // O-3：机制层 reason 词表共 10 个稳定值，若只映射 3 个，其余会落到
+    // 关键词路径并按文案漂移（例如 budget/denied 被误判 unknown）。
+    let cases = [
+        (gen::AIRY_RS_REASON_CONFIG, "config"),
+        (gen::AIRY_RS_REASON_PROVIDER, "unreachable"),
+        (gen::AIRY_RS_REASON_PROVIDER_ERR, "rejected"),
+        (gen::AIRY_RS_REASON_BUDGET, "budget"),
+        (gen::AIRY_RS_REASON_TOOL, "tool"),
+        (gen::AIRY_RS_REASON_DENIED, "denied"),
+        (gen::AIRY_RS_REASON_EMPTY, "empty"),
+        (gen::AIRY_RS_REASON_AGENT, "agent"),
+        (gen::AIRY_RS_REASON_UNMET, "unmet"),
+        (gen::AIRY_RS_REASON_UNVERIFIED, "unverified"),
+    ];
+    for (reason, want) in cases {
+        let got = from_wire(reason).unwrap_or_else(|| panic!("{reason} 未映射"));
+        assert_eq!(got.code, want, "reason={reason}");
+    }
+}
+
+#[test]
+fn wire_reason_outranks_summary() {
+    // 摘要文案会被改写/本地化，归类只认载荷 reason（机制层权威）。
+    let mut agg = ErrAgg::new();
+    let c = agg.record_wire(Some(gen::AIRY_RS_REASON_PROVIDER_ERR), "请求超时", 1_000);
+    assert_eq!(c.code, "rejected");
+    // 未登记的原因回落关键词归类，新原因上线不被吞掉。
+    let c = agg.record_wire(Some("vendor_new_reason"), "connection refused", 2_000);
+    assert_eq!(c.code, "unreachable");
+    // 旧引擎无载荷、或载荷 reason 为空串：与 record 的关键词路径一致。
+    let c = agg.record_wire(Some(""), "未配置可用模型", 3_000);
+    assert_eq!(c.code, "config");
 }
 
 #[test]

@@ -21,11 +21,16 @@
 //     无池索引字段；该设计随 §5A.0 一并收敛，本版不引入第二份字符串池。
 //
 // 不变量（属性测试实证）：对任意 max ≥ 2，折行结果每段显示宽度 ≤ max 且
-// 拼接无损；对任意 max，截断结果显示宽度 ≤ max；列宽分配结果的实渲染总宽
-// （Σ(列宽+unit)+fixed）≤ 可用宽度。
+// 非空白字符拼接无损（断点处的空白折叠为换行）；组合字符恒随基字符同段，
+// ZWJ 序列与 emoji 修饰符不拆散；对任意 max，截断结果显示宽度 ≤ max；
+// 列宽分配结果的实渲染总宽（Σ(列宽+unit)+fixed）≤ 可用宽度。
 
+use ratatui::style::Style;
 use ratatui::text::Span;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// 零宽连接符：其两侧字形在终端合成为一个字形，折行不得从中间切开。
+const ZWJ: char = '\u{200D}';
 
 /// 字符串显示宽度（CJK/全角按 2 列，组合字符按 0 列）。
 pub(crate) fn width(s: &str) -> usize {
@@ -81,7 +86,11 @@ pub(crate) fn pad(s: &str, cols: usize) -> String {
     }
 }
 
-/// 按显示宽度折行（无断词语义，逐字符硬折）。
+/// 按显示宽度折行（词边界优先，词超宽时退化为逐字符硬折）。
+///
+/// 断点选择（X4-01b）：优先在空白串之前断行，断行处的空白折叠为换行，故
+/// 非空白字符拼接无损；一段内没有空白（中文、长标识符）时才按字符硬折，
+/// 保证每段显示宽度恒 ≤ `max`。
 ///
 /// `max` < 2 时单列无法容纳任何双列字符，原样返回单段（调用方已用
 /// `.max(8)` 兜底，此处仅保证确定性且不丢字符）。
@@ -92,29 +101,18 @@ pub(crate) fn wrap(s: &str, max: usize) -> Vec<String> {
     if max < 2 {
         return vec![s.to_string()];
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
-    for ch in s.chars() {
-        let w = char_w(ch);
-        if cur_w + w > max && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            cur_w = 0;
-        }
-        cur.push(ch);
-        cur_w += w;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    let units: Vec<(char, Style)> = s.chars().map(|c| (c, Style::default())).collect();
+    fold(&units, max)
+        .into_iter()
+        .map(|line| line.into_iter().map(|(c, _)| c).collect())
+        .collect()
 }
 
-/// 按显示宽度折行一组带样式片段：结果每段显示宽度 ≤ `max`，拼接无损。
+/// 按显示宽度折行一组带样式片段：结果每段显示宽度 ≤ `max`，非空白字符无损。
 ///
 /// markdown 的行内样式在解析期已定型为片段序列，折行不能再退化为纯字符串
-/// 处理（否则样式丢失或需二次解析）；此处按 `char_w` 逐字符切分并保留原样式，
-/// 使其与 [`wrap`] 共享同一宽度口径。
+/// 处理（否则样式丢失或需二次解析）；此处把片段摊平为带样式的字符序列，
+/// 与 [`wrap`] 共用同一断点算法与宽度口径，再按样式合并回片段。
 pub(crate) fn wrap_spans(spans: &[Span<'_>], max: usize) -> Vec<Vec<Span<'static>>> {
     if max < 2 {
         return vec![spans
@@ -122,35 +120,185 @@ pub(crate) fn wrap_spans(spans: &[Span<'_>], max: usize) -> Vec<Vec<Span<'static
             .map(|s| Span::styled(s.content.to_string(), s.style))
             .collect()];
     }
+    let units: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
+        .collect();
     let mut out: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut cur: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-    for sp in spans {
-        let style = sp.style;
+    for line in fold(&units, max) {
+        let mut spans_out: Vec<Span<'static>> = Vec::new();
         let mut buf = String::new();
-        for ch in sp.content.chars() {
-            let w = char_w(ch);
-            if cur_w + w > max && cur_w > 0 {
-                if !buf.is_empty() {
-                    cur.push(Span::styled(std::mem::take(&mut buf), style));
-                }
-                out.push(std::mem::take(&mut cur));
-                cur_w = 0;
+        let mut cur_style = Style::default();
+        for (i, (c, st)) in line.into_iter().enumerate() {
+            if i > 0 && st != cur_style {
+                spans_out.push(Span::styled(std::mem::take(&mut buf), cur_style));
             }
-            buf.push(ch);
-            cur_w += w;
+            cur_style = st;
+            buf.push(c);
         }
         if !buf.is_empty() {
-            cur.push(Span::styled(buf, style));
+            spans_out.push(Span::styled(buf, cur_style));
         }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
+        out.push(spans_out);
     }
     if out.is_empty() {
         out.push(Vec::new());
     }
     out
+}
+
+/// 折行核心：带样式的字符序列 → 行序列。
+///
+/// 断点机会记录在 `brk`：最近一次「空白串起点」的下标（不含该空白），
+/// 只有在它之前已有非空白内容时才可用来断行。行满时优先回退到该点，
+/// 走不通则硬折；两条路径都保证结果宽度 ≤ `max`。
+///
+/// 输入先按「基字符 + 附加序列」切簇（X4-03a/03b）：组合符、变体选择符
+/// 显示宽度为 0，逐字符断行会把附加符甩到下一行行首；ZWJ 与 emoji 修饰符
+/// 则会把一个字形拆成多段。成簇后整簇参与宽度判定与搬移，字形不可拆。
+fn fold(units: &[(char, Style)], max: usize) -> Vec<Vec<(char, Style)>> {
+    let mut out: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut cur_w = 0usize;
+    let mut brk: Option<usize> = None;
+    let mut prev_ws = false;
+    let mut has_text = false;
+    let mut any_text = false;
+
+    let mut idx = 0usize;
+    while idx < units.len() {
+        let from = idx;
+        idx = cluster_end(units, from);
+        let cluster = &units[from..idx];
+        let w = cluster_w(cluster);
+        let ch = cluster[0].0;
+        let cl_ws = ch.is_whitespace();
+        while !cur.is_empty() && cur_w + w > max {
+            if let Some(b) = brk {
+                out.push(cur.drain(..b).collect());
+                // 断点处的空白折叠为换行：剩下的只可能是空白串 + 后续内容
+                cur = std::mem::take(&mut cur)
+                    .into_iter()
+                    .skip_while(|(c, _)| c.is_whitespace())
+                    .collect();
+                cur_w = units_w(&cur);
+                has_text = cur.iter().any(|(c, _)| !c.is_whitespace());
+                prev_ws = false;
+                brk = last_break(&cur);
+            } else {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+                has_text = false;
+                prev_ws = false;
+            }
+        }
+        // 行首空白：上一行已在断点处折叠（或本身以空白开头），丢弃即可；
+        // 否则空格会粘到新行行首，使后续词被无谓挤断（"hello world" → " worl"）。
+        if cur.is_empty() && cl_ws {
+            prev_ws = true;
+            continue;
+        }
+        if cl_ws {
+            if !prev_ws && has_text {
+                brk = Some(cur.len());
+            }
+        } else {
+            has_text = true;
+            any_text = true;
+        }
+        prev_ws = cl_ws;
+        cur.extend_from_slice(cluster);
+        cur_w += w;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    } else if out.is_empty() && !any_text {
+        // 纯空白输入：保留一行，避免调用方拿不到任何行
+        out.push(units.to_vec());
+    }
+    out
+}
+
+/// 组合簇终点：基字符 + 附加符（零宽）+ ZWJ 连接的字形 + emoji 修饰符。
+///
+/// ZWJ 之后的字符与前一字形合成一体（家庭/职业 emoji），肤色修饰符同理；
+/// 二者若各自成簇，折行点会插进字形内部，渲染出半个 emoji 或改色字形。
+fn cluster_end(units: &[(char, Style)], start: usize) -> usize {
+    let mut i = start + 1;
+    loop {
+        while i < units.len() && char_w(units[i].0) == 0 {
+            i += 1;
+        }
+        if i >= units.len() {
+            return i;
+        }
+        if units[i - 1].0 == ZWJ || is_emoji_mod(units[i].0) {
+            i += 1;
+        } else {
+            return i;
+        }
+    }
+}
+
+/// 簇显示宽度：ZWJ 序列由终端合成单字形，按首字符宽度计；带 emoji 呈现
+/// 选择符或键帽组合的簇至少占 2 列；肤色修饰符不另占列；其余按字符宽度和。
+fn cluster_w(cluster: &[(char, Style)]) -> usize {
+    if cluster.iter().any(|&(c, _)| c == ZWJ) {
+        return char_w(cluster[0].0).max(1);
+    }
+    if is_emoji_mod(cluster[0].0) {
+        // 孤立修饰符（前面没有基字形）：按自身宽度保守计入
+        return char_w(cluster[0].0);
+    }
+    let sum: usize = cluster
+        .iter()
+        .filter(|&&(c, _)| !is_emoji_mod(c))
+        .map(|&(c, _)| char_w(c))
+        .sum();
+    let wide = cluster
+        .iter()
+        .any(|&(c, _)| c == '\u{FE0F}' || c == '\u{20E3}');
+    if wide {
+        sum.max(2)
+    } else {
+        sum
+    }
+}
+
+/// 一段字符序列的总显示宽度（按簇计算，ZWJ 序列只计一次）。
+fn units_w(units: &[(char, Style)]) -> usize {
+    let mut w = 0usize;
+    let mut i = 0usize;
+    while i < units.len() {
+        let end = cluster_end(units, i);
+        w += cluster_w(&units[i..end]);
+        i = end;
+    }
+    w
+}
+
+/// emoji 肤色修饰符 U+1F3FB..=U+1F3FF：并入前一字形，不另占列。
+fn is_emoji_mod(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+/// 最近一次可断行位置：空白串的起点，且其前缀含非空白内容；否则 `None`。
+fn last_break(line: &[(char, Style)]) -> Option<usize> {
+    let mut pos = None;
+    let mut in_ws = false;
+    let mut seen_text = false;
+    for (i, (c, _)) in line.iter().enumerate() {
+        if c.is_whitespace() {
+            if seen_text && !in_ws {
+                pos = Some(i);
+            }
+            in_ws = true;
+        } else {
+            seen_text = true;
+            in_ws = false;
+        }
+    }
+    pos
 }
 
 /// 按显示宽度截断一组带样式片段（超宽以省略号收尾）；结果宽度恒 ≤ `max`。
@@ -229,167 +377,5 @@ pub(crate) fn alloc_cols(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 混排语料：ASCII / CJK / 全角标点 / 全角字母数字 / 组合字符（e+U+0301）
-    const SAMPLES: &[&str] = &[
-        "hello world",
-        "你好世界",
-        "上下文窗口 hello 世界",
-        "全角标点：（测试）、「引用」——破折号",
-        "组合字符 e\u{0301}a\u{0301}o\u{0301} 结束",
-        "混合 mix 文字 e\u{0301} 与 全角，标点。",
-        "ｆｕｌｌｗｉｄｔｈ ＡＢＣ１２３",
-        "a你b好c世d界e",
-    ];
-
-    #[test]
-    fn line_w_sums_span_widths() {
-        let spans = vec![Span::raw("◈ AirymaxRT"), Span::raw("  极境智能体运行平台")];
-        assert_eq!(line_w(&spans), width("◈ AirymaxRT  极境智能体运行平台"));
-        assert_eq!(line_w(&[]), 0);
-    }
-
-    #[test]
-    fn width_counts_cjk_and_fullwidth_as_two() {
-        assert_eq!(width(""), 0);
-        assert_eq!(width("abc"), 3);
-        assert_eq!(width("中文"), 4);
-        assert_eq!(width("，"), 2);
-        assert_eq!(width("Ａ"), 2);
-    }
-
-    #[test]
-    fn wrap_short_text_stays_single_line() {
-        assert_eq!(wrap("你好", 10), vec!["你好"]);
-        assert_eq!(wrap("abc", 10), vec!["abc"]);
-        assert_eq!(wrap("hello world", 5), vec!["hello", " worl", "d"]);
-    }
-
-    #[test]
-    fn wrap_splits_by_display_width() {
-        assert_eq!(wrap("你好世界", 5), vec!["你好", "世界"]);
-        assert_eq!(wrap("abcdef", 3), vec!["abc", "def"]);
-        assert_eq!(wrap("a你好b", 4), vec!["a你", "好b"]);
-        let narrow = wrap("上下文窗口", 4);
-        assert!(narrow.iter().all(|p| width(p) <= 4), "{narrow:?}");
-    }
-
-    #[test]
-    fn wrap_empty_and_degenerate_width() {
-        assert!(wrap("", 10).is_empty());
-        assert_eq!(wrap("abc", 1), vec!["abc"]);
-        assert_eq!(wrap("abc", 0), vec!["abc"]);
-    }
-
-    #[test]
-    fn clip_never_exceeds_budget() {
-        for max in 0..=200usize {
-            for s in SAMPLES {
-                let c = clip(s, max);
-                assert!(
-                    width(&c) <= max,
-                    "clip 溢出: s={s:?} max={max} out={c:?} w={}",
-                    width(&c)
-                );
-                if max >= width(s) {
-                    assert_eq!(c, *s, "未超宽应原样返回: s={s:?} max={max}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn clip_keeps_prefix_and_marks_ellipsis() {
-        assert_eq!(clip("abcdef", 3), "ab…");
-        assert_eq!(clip("中文汉字", 5), "中文…");
-        assert_eq!(clip("abc", 0), "");
-        assert_eq!(clip("abc", 3), "abc");
-    }
-
-    #[test]
-    fn pad_reaches_exact_columns() {
-        for cols in 0..=40usize {
-            for s in SAMPLES {
-                let p = pad(s, cols);
-                if cols >= width(s) {
-                    assert_eq!(width(&p), cols, "padding 应精确到列: s={s:?} cols={cols}");
-                } else {
-                    assert_eq!(p, *s, "超宽不截断: s={s:?} cols={cols}");
-                }
-            }
-        }
-    }
-
-    /// R4 验收：宽度 20..200 全边界扫描，折行右边界零溢出（组合字符混排）。
-    #[test]
-    fn wrap_right_edge_never_overflows() {
-        for max in 20..=200usize {
-            for s in SAMPLES {
-                for piece in wrap(s, max) {
-                    assert!(
-                        width(&piece) <= max,
-                        "折行溢出: s={s:?} max={max} piece={piece:?} w={}",
-                        width(&piece)
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn wrap_is_lossless() {
-        for max in 2..=200usize {
-            for s in SAMPLES {
-                let joined: String = wrap(s, max).concat();
-                assert_eq!(joined, *s, "折行丢字符: s={s:?} max={max}");
-            }
-        }
-    }
-
-    #[test]
-    fn alloc_cols_never_exceeds_available() {
-        let wants: &[Vec<usize>] = &[
-            vec![0],
-            vec![1, 1],
-            vec![5, 3, 2],
-            vec![40, 40, 40],
-            vec![1, 100],
-            vec![0, 0, 0],
-            vec![120, 120, 120, 120, 120],
-        ];
-        for avail in 0..=200usize {
-            for w in wants {
-                let got = alloc_cols(w, 3, 1, avail);
-                match got {
-                    Some(cols) => {
-                        assert_eq!(cols.len(), w.len());
-                        let total: usize = cols.iter().map(|c| c + 3).sum::<usize>() + 1;
-                        assert!(
-                            total <= avail,
-                            "列宽分配溢出: want={w:?} avail={avail} cols={cols:?} total={total}"
-                        );
-                    }
-                    None => {
-                        // 仅在最小布局都放不下时才允许失败
-                        assert!(
-                            avail < w.len() * 4 + 1,
-                            "可用宽度充足却拒绝分配: want={w:?} avail={avail}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn alloc_cols_keeps_columns_when_room_enough() {
-        assert_eq!(alloc_cols(&[5, 3], 3, 1, 40), Some(vec![5, 3]));
-        assert_eq!(alloc_cols(&[], 3, 1, 40), Some(vec![]));
-        // 恰好容下最小布局（每列 1 列内容 + unit 3 + fixed 1 = 9）时应保留各列
-        assert_eq!(alloc_cols(&[40, 40], 3, 1, 9), Some(vec![1, 1]));
-        // 再少 1 列则连最小布局都放不下，降级为 None
-        assert_eq!(alloc_cols(&[40, 40], 3, 1, 8), None);
-    }
-}
+#[path = "grid_tests.rs"]
+mod tests;

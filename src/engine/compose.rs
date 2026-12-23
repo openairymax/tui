@@ -92,23 +92,24 @@ const fn backoff(faults: u32) -> u32 {
     }
 }
 
-/// 原子帧括约（IS-15 / X2-13）：支持同步输出（DEC 2026）的终端把一帧的全部
-/// 字节当作一次更新呈现，半帧不上屏；不支持该私有模式的终端按规范忽略，
-/// 等价 no-op。由后端实现，合成层只负责把一次 `terminal.draw` 括在中间。
-pub(crate) trait FrameSync {
-    /// 进入同步更新：后续字节在终端侧暂存。
-    fn begin_frame(&mut self) -> io::Result<()>;
-    /// 退出同步更新并冲刷：终端在此刻一次性呈现整帧。
-    fn end_frame(&mut self) -> io::Result<()>;
-}
-
-impl FrameSync for ratatui::backend::TestBackend {
-    fn begin_frame(&mut self) -> io::Result<()> {
-        Ok(())
+/// 退避抖动：在 `backoff` 底数上叠加至多 50% 的确定性偏移（IS-30 抖动叠加）。
+///
+/// 抖动源只取故障序号，不取时钟——保持本层「时间无关、可确定性重放」的前提
+/// （§5A.2）：同一故障序号的抖动恒定，单测与实机可复算。上限仍是 `RETRY_CAP`。
+const fn jittered(faults: u32) -> u32 {
+    let base = backoff(faults);
+    let spread = base / 2;
+    if spread == 0 {
+        return base;
     }
-
-    fn end_frame(&mut self) -> io::Result<()> {
-        Ok(())
+    // 32 位乘法散列取高位，避免低位周期；只影响抖动幅度，不改变退避量级。
+    let salt = faults.wrapping_mul(2_654_435_761) >> 16;
+    let extra = salt % (spread + 1);
+    let v = base + extra;
+    if v > RETRY_CAP {
+        RETRY_CAP
+    } else {
+        v
     }
 }
 
@@ -117,20 +118,13 @@ impl FrameSync for ratatui::backend::TestBackend {
 /// 隔离窗口置位期间，panic 钩子不得还原终端——否则备用屏退出、上一帧丢失、
 /// 隔离形同虚设。`AssertUnwindSafe` 的依据：回调 panic 时 ratatui 的
 /// flush/swap_buffers 不可达，Terminal 无半帧状态，跨边界继续使用安全。
-///
-/// 括约顺序固定为 begin → draw → end：draw 中途 panic 时 end 仍会执行，否则
-/// 终端会永久停在同步更新态（画面冻结），这比丢一帧严重得多。
 fn draw_once<B, F>(terminal: &mut Terminal<B>, render: F) -> Result<(), Fault>
 where
-    B: Backend + FrameSync,
+    B: Backend,
     F: FnOnce(&mut Frame),
 {
     term::set_render_guard(true);
-    let _ = terminal.backend_mut().begin_frame();
-    // `CompletedFrame` 借用 terminal 到其析构为止，这里立刻收敛成 `()`，
-    // 否则 end_frame 的再借用与它冲突（E0501）。
-    let drawn = panic::catch_unwind(AssertUnwindSafe(|| terminal.draw(render).map(|_| ())));
-    let _ = terminal.backend_mut().end_frame();
+    let drawn = panic::catch_unwind(AssertUnwindSafe(|| terminal.draw(render)));
     term::set_render_guard(false);
     match drawn {
         Ok(Ok(_)) => Ok(()),
@@ -185,7 +179,7 @@ impl Compositor {
     /// 成帧尝试若干轮（不触碰后端）以避免自旋；冷却耗尽自动重试，成功一帧即自愈。
     pub(crate) fn frame<B, F>(&mut self, terminal: &mut Terminal<B>, render: F) -> FrameOutcome
     where
-        B: Backend + FrameSync,
+        B: Backend,
         F: FnOnce(&mut Frame),
     {
         if let Some(dead) = self.dead {
@@ -230,7 +224,7 @@ impl Compositor {
     /// 记一次故障并进入重连冷却。保持 `dirty`：冷却耗尽后仍待重绘。
     fn degrade(&mut self, fault: &Fault) {
         self.faults = self.faults.saturating_add(1);
-        self.cooldown = backoff(self.faults);
+        self.cooldown = jittered(self.faults);
         match fault {
             Fault::Panic => log::warn!(
                 "engine/compose: 渲染回调 panic，已隔离（第 {} 次，暂停 {} 轮）",
@@ -261,7 +255,7 @@ impl Compositor {
 
 #[cfg(test)]
 mod tests {
-    use super::{backoff, Compositor, Dead, FrameOutcome, FrameSync, RETRY_CAP};
+    use super::{backoff, jittered, Compositor, Dead, FrameOutcome, RETRY_CAP};
     use ratatui::backend::{Backend, TestBackend, WindowSize};
     use ratatui::buffer::{Buffer, Cell as TermCell};
     use ratatui::layout::{Position, Size};
@@ -355,6 +349,79 @@ mod tests {
         assert_eq!(backoff(u32::MAX), RETRY_CAP, "封顶不得随故障数溢出");
     }
 
+    /// IS-30 抖动：幅度落在 [底数, 底数×1.5] 内、封顶 `RETRY_CAP`、同序号可复现。
+    #[test]
+    fn retry_jitter_stays_in_window_and_is_reproducible() {
+        let mut varied = false;
+        for n in 1..=12u32 {
+            let base = backoff(n);
+            let j = jittered(n);
+            assert!(j >= base, "抖动不得低于底数：n={n} base={base} j={j}");
+            assert!(
+                j <= base + base / 2,
+                "抖动叠加不得超过 50%：n={n} base={base} j={j}"
+            );
+            assert!(j <= RETRY_CAP, "抖动不得突破上限：n={n} j={j}");
+            assert_eq!(j, jittered(n), "同一故障序号的抖动必须可复现");
+            if j > base {
+                varied = true;
+            }
+        }
+        assert!(varied, "抖动必须在部分序号上实际生效");
+        assert_eq!(jittered(u32::MAX), RETRY_CAP, "封顶不得随故障数溢出");
+    }
+
+    /// IS-30 断网恢复：约 3s（60fps≈180 帧）持续写失败时画面暂停但不自旋，
+    /// 网络恢复后首帧即成画。冷却把 180 次请求压到有界重连次数。
+    #[test]
+    fn sustained_outage_recovers_after_three_seconds_of_frames() {
+        let backend = FlakyBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("测试后端构造");
+        let mut compose = Compositor::new();
+        assert_eq!(
+            compose.frame(&mut terminal, |f| paint(f, "在线")),
+            FrameOutcome::Drawn
+        );
+
+        // 断网：连续 180 帧（约 3s）全部降级，会话不退出。
+        terminal
+            .backend_mut()
+            .failing
+            .set(Some(io::ErrorKind::TimedOut));
+        compose.invalidate();
+        for _ in 0..180 {
+            assert_eq!(
+                compose.frame(&mut terminal, |f| paint(f, "不应出现")),
+                FrameOutcome::Degraded,
+                "断网期间只能降级，不得成帧或退出"
+            );
+        }
+        assert!(
+            compose.faults <= 10,
+            "冷却须把 180 帧压到有界重连次数，实为 {}",
+            compose.faults
+        );
+        assert!(
+            terminal.backend().writes.get() < 200,
+            "断网期间不得故障自旋，实写 {} 次",
+            terminal.backend().writes.get()
+        );
+
+        // 网络恢复：至多再等一个退避窗口即重连成画（冷却中不触碰后端）。
+        terminal.backend_mut().failing.set(None);
+        let mut recovered = None;
+        for i in 0..=RETRY_CAP {
+            if compose.frame(&mut terminal, |f| paint(f, "恢复")) == FrameOutcome::Drawn {
+                recovered = Some(i);
+                break;
+            }
+        }
+        let wait = recovered.expect("恢复后必须在退避窗口内成画");
+        assert!(wait <= RETRY_CAP, "重连等待不得突破上限：{wait}");
+        assert!(!compose.degraded(), "恢复后一帧即自愈");
+        assert_eq!(compose.drawn, 2);
+    }
+
     /// §5A.3 W10 验收：注入渲染回调 panic → 本层隔离、上一帧保留、随后自愈。
     #[test]
     fn render_panic_is_isolated_and_previous_frame_survives() {
@@ -423,18 +490,6 @@ mod tests {
                 return Err(io::Error::new(kind, "注入写失败"));
             }
             Ok(())
-        }
-    }
-
-    /// 括约走与内容相同的写通道：故障注入同样落在 Begin/End 上，
-    /// 合成层必须原样收敛为后端故障而不是 panic。
-    impl FrameSync for FlakyBackend {
-        fn begin_frame(&mut self) -> io::Result<()> {
-            self.write()
-        }
-
-        fn end_frame(&mut self) -> io::Result<()> {
-            self.write()
         }
     }
 
