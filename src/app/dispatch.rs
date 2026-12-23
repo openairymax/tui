@@ -86,7 +86,7 @@ impl App {
             "messages": [{ "role": "user", "content": prompt }],
         });
         if !self.model.is_empty() {
-            params["model"] = json!(&self.model);
+            params["model"] = serde_json::json!(&self.model);
         }
         log::info!(
             "start_text_pending: 纯文本辅助轮经 llm.complete 下发（kind={:?}，id={}，prompt_len={}）",
