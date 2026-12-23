@@ -5,8 +5,27 @@
 //
 // 后台请求派发：运行轮参数装配、工具事件渲染。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::lane::TurnArgs;
 use super::*;
+
+/// 纯文本辅助轮判定：GCCP 提问、GRAD 生成/修订只消费模型文本。
+/// 这些轮走 llm.complete（无工具目录、无任务台账）；经 task.submit_stream
+/// 进入 agent_d 会暴露工具，弱模型会把提示词当任务执行并改写文件，导致
+/// 本轮拿不到 GRAD 判据块。
+pub(super) fn is_text_round(kind: &PendingKind) -> bool {
+    matches!(
+        kind,
+        PendingKind::AskGccp { .. }
+            | PendingKind::GradPlan
+            | PendingKind::GradConfirm { confirmed: false }
+    )
+}
+
+/// 纯文本辅助轮的查询帧 id 序号：中止后迟到的应答不得被下一轮误取，
+/// 每轮生成独立 id，避免查询表按 id 覆盖/错配。
+static TEXT_ROUND_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl App {
     /// 分派一个后台 LLM 请求（统一走事件管道）。
@@ -37,6 +56,10 @@ impl App {
             history.is_some(),
             gccp_answers.is_some()
         );
+        if is_text_round(&kind) {
+            self.start_text_pending(kind, prompt);
+            return;
+        }
         self.start_turn(
             kind,
             prompt,
@@ -47,6 +70,57 @@ impl App {
                 ..TurnArgs::default()
             },
         );
+    }
+
+    /// 发起纯文本辅助轮：经事件管道查询帧调用 llm.complete 完成一次无工具
+    /// 生成，结果按查询应答摘取，由 poll_pending 落定到既有 apply 路径。
+    ///
+    /// 与运行轮共用事件管道生命周期（懒重挂）与在途句柄，但不下发 prompt
+    /// 帧、不进服务端任务引擎，因此不产生任务台账，也不暴露工具目录。
+    pub(super) fn start_text_pending(&mut self, kind: PendingKind, prompt: &str) {
+        if self.ev.is_none() {
+            self.attach_lane();
+        }
+        let id = format!("text.{}", TEXT_ROUND_SEQ.fetch_add(1, Ordering::Relaxed));
+        let mut params = serde_json::json!({
+            "messages": [{ "role": "user", "content": prompt }],
+        });
+        if !self.model.is_empty() {
+            params["model"] = json!(&self.model);
+        }
+        log::info!(
+            "start_text_pending: 纯文本辅助轮经 llm.complete 下发（kind={:?}，id={}，prompt_len={}）",
+            kind,
+            id,
+            prompt.len()
+        );
+        match self.send_query(&id, "llm.complete", &params) {
+            Ok(()) => {
+                // 占位句柄：文本轮结果来自查询应答而非 oneshot，rx 只为满足
+                // PendingTurn 形状；该通道不参与落定判定。
+                let (_tx, rx) = tokio::sync::oneshot::channel();
+                let conv = self.current_conv();
+                self.pending = Some(PendingTurn {
+                    rx,
+                    kind,
+                    task: None,
+                    session_id: conv,
+                    stream_rx: None,
+                    tool_rx: None,
+                    query_id: Some(id),
+                });
+                self.begin_busy();
+                self.set_task_control(TaskControl::Running);
+            }
+            Err(e) => {
+                let why = self.lane_err.clone().unwrap_or(e);
+                self.add_message(
+                    MessageRole::System,
+                    format!("事件管道不可用（{why}）：本轮已中止。"),
+                );
+                self.loading = false;
+            }
+        }
     }
 
     /// 发起流式对话轮请求（统一任务编排入口，C-15）：所有普通对话轮经
@@ -127,6 +201,7 @@ impl App {
                     session_id: String::new(),
                     stream_rx: None,
                     tool_rx: None,
+                    query_id: Some("turns.get".to_string()),
                 });
                 self.begin_busy();
                 self.set_task_control(TaskControl::Running);

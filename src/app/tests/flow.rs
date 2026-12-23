@@ -137,6 +137,7 @@ async fn stream_delta_lands_on_arrival_and_settles() {
         session_id: "sess_b2".to_string(),
         stream_rx: Some(stream_rx),
         tool_rx: None,
+        query_id: None,
     });
 
     let text = "服务端增量到达即整块上屏，无附加延迟。";
@@ -646,4 +647,72 @@ fn view_failed_steps_lists_switch_reason() {
         "须列出换路原因: {note}"
     );
     assert!(!app.is_busy(), "查看失败步骤不应发起请求");
+}
+
+/// 纯文本辅助轮判定：仅 GCCP 提问/GRAD 生成/修订走 llm.complete，
+/// 对话轮与已确认的执行轮必须留在任务编排通道。
+#[test]
+fn text_round_classification() {
+    assert!(super::super::dispatch::is_text_round(
+        &PendingKind::AskGccp { round: 1 }
+    ));
+    assert!(super::super::dispatch::is_text_round(
+        &PendingKind::GradPlan
+    ));
+    assert!(super::super::dispatch::is_text_round(
+        &PendingKind::GradConfirm { confirmed: false }
+    ));
+    assert!(!super::super::dispatch::is_text_round(
+        &PendingKind::GradConfirm { confirmed: true }
+    ));
+    assert!(!super::super::dispatch::is_text_round(
+        &PendingKind::ChatRound {
+            input: String::new()
+        }
+    ));
+    assert!(!super::super::dispatch::is_text_round(
+        &PendingKind::StreamRound {
+            input: String::new()
+        }
+    ));
+}
+
+/// 纯文本辅助轮经查询帧 llm.complete 下发：不建运行轮 lane，在途句柄
+/// 携带查询 id，中止时清空。
+#[tokio::test]
+async fn text_round_uses_query_frame() {
+    let _h = crate::test_env::Home::new("text-round-query");
+    let mut app = App::new("agents/main.agent.yaml");
+    attach_pipe(&mut app);
+    app.start_text_pending(PendingKind::GradPlan, "生成流程图");
+    let p = app.pending.as_ref().expect("应登记在途请求");
+    let qid = p.query_id.as_deref().expect("文本轮须带查询 id");
+    assert!(qid.starts_with("text."), "查询 id 应独立编号: {qid}");
+    assert!(app.lane.is_none(), "文本轮不应创建运行轮 lane");
+    app.abort_task();
+    assert!(app.pending.is_none(), "中止后应清空在途请求");
+}
+
+/// llm.complete 应答映射：文本/令牌/费用来自 provider，不伪造任务字段。
+#[test]
+fn complete_reply_maps_provider_fields() {
+    let v = serde_json::json!({
+        "choices": [{ "content": "[CRITERIA][][/CRITERIA]" }],
+        "usage": { "total_tokens": 42 },
+        "cost_usd": 0.01
+    });
+    let r = super::super::query::complete_reply(&v).expect("应能解析");
+    assert_eq!(r.response, "[CRITERIA][][/CRITERIA]");
+    assert_eq!(r.tokens_used, Some(42));
+    assert_eq!(r.cost_usd, Some(0.01));
+    let u = r.usage.expect("应带 usage");
+    assert_eq!(u.total, 42);
+    assert_eq!(u.source, "provider");
+    assert!(r.task_id.is_none(), "文本轮不得伪造任务身份");
+
+    let empty =
+        super::super::query::complete_reply(&serde_json::json!({})).expect("空应答也可解析");
+    assert!(empty.response.is_empty());
+    assert!(empty.tokens_used.is_none());
+    assert!(empty.cost_usd.is_none());
 }

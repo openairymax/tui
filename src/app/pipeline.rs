@@ -48,6 +48,9 @@ pub(super) struct PendingTurn {
     pub(super) stream_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     /// 流式工具事件接收端（tool_call/tool_result JSON，option：非流式请求为 None）
     pub(super) tool_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    /// 经查询帧下发的轮次：应答按该 id 从查询表摘取（None 走 oneshot）。
+    /// 纯文本辅助轮与断点查询都走这条通道，结果不经 oneshot。
+    pub(super) query_id: Option<String>,
 }
 
 /// 后台请求的结果载荷（LLM 调用结果 / 断点查询结果）。

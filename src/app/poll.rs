@@ -467,12 +467,24 @@ impl App {
         // 打字机 reveal 追平。动画只作用于流式期间，**不构成落定门控**：
         // 关闭动画（默认）时上屏与落定同刻；开启动画时落定会丢弃未播完的
         // 余量，用户感知为"结果到达即完成"，而非"等动画播完"。
-        // D-15：TurnState 的结果来自查询帧应答（不经 oneshot）。应答未到
-        // 即原样放回；管道已退出则按失败落定，避免 loading 悬死。
-        let outcome = if matches!(&p.kind, PendingKind::TurnState) {
-            match self.take_query("turns.get") {
-                Some(r) => PendingOutcome::Turns(r.map_err(|e| anyhow!(e))),
-                None if !self.pipe_alive() => PendingOutcome::Turns(Err(anyhow!("事件管道不可用"))),
+        // D-15：查询帧轮次（TurnState / 纯文本辅助轮）的结果来自 query_result
+        // 应答（不经 oneshot）。应答未到即原样放回；管道已退出则按失败落定，
+        // 避免 loading 悬死。
+        let outcome = if let Some(qid) = p.query_id.clone() {
+            let turns = matches!(&p.kind, PendingKind::TurnState);
+            match self.take_query(&qid) {
+                Some(Ok(v)) if turns => PendingOutcome::Turns(Ok(v)),
+                Some(Ok(v)) => PendingOutcome::Run(super::query::complete_reply(&v)),
+                Some(Err(e)) if turns => PendingOutcome::Turns(Err(anyhow!(e))),
+                Some(Err(e)) => PendingOutcome::Run(Err(anyhow!(e))),
+                None if !self.pipe_alive() => {
+                    let e = anyhow!("事件管道不可用");
+                    if turns {
+                        PendingOutcome::Turns(Err(e))
+                    } else {
+                        PendingOutcome::Run(Err(e))
+                    }
+                }
                 None => {
                     self.pending = Some(p);
                     return true;

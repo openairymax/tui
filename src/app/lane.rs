@@ -107,6 +107,7 @@ impl App {
             session_id: sid.clone(),
             stream_rx: None,
             tool_rx: None,
+            query_id: None,
         });
         self.lane = Some(LaneTurn {
             base,

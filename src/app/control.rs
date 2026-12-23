@@ -99,13 +99,21 @@ impl App {
             }
             session_id = p.session_id.clone();
         }
-        let kind = self
+        let (kind, query_id) = self
             .pending
             .take()
-            .map(|p| p.kind)
-            .unwrap_or(PendingKind::ChatRound {
-                input: String::new(),
-            });
+            .map(|p| (p.kind, p.query_id))
+            .unwrap_or((
+                PendingKind::ChatRound {
+                    input: String::new(),
+                },
+                None,
+            ));
+        // 查询帧轮次（断点查询/纯文本辅助轮）：丢弃可能已落地的应答，避免
+        // 残留在查询表里被后续同 id 请求误取。
+        if let Some(qid) = query_id {
+            let _ = self.take_query(&qid);
+        }
         self.loading = false;
         // 中止后保持中止态（状态徽章显示「已中止」）；新交互发起时复位 Running
         self.set_task_control(TaskControl::Aborted);
@@ -152,8 +160,6 @@ impl App {
                 self.task_mode = false;
             }
             PendingKind::TurnState => {
-                // 丢弃可能已落地的查询应答，避免残留在查询表里
-                let _ = self.take_query("turns.get");
                 self.add_message(MessageRole::System, "已中止断点查询。".to_string());
             }
         }

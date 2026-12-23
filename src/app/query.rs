@@ -265,6 +265,33 @@ fn field_i64(v: &serde_json::Value, key: &str) -> Option<i64> {
     n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))
 }
 
+/// llm.complete 应答 → RunResponse：只填文本辅助轮消费的字段
+/// （response/usage/tokens_used/cost_usd），其余任务字段保持缺省，避免把
+/// 无工具文本轮伪装成执行轮结果（无 session/task 身份、无工具轨迹）。
+pub(super) fn complete_reply(v: &serde_json::Value) -> Result<RunResponse> {
+    let response = v
+        .pointer("/choices/0/content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    let total = v
+        .pointer("/usage/total_tokens")
+        .and_then(|t| t.as_u64())
+        .or_else(|| v.get("total_tokens").and_then(|t| t.as_u64()));
+    let usage = total.map(|t| crate::client::Usage {
+        total: t,
+        source: "provider".to_string(),
+    });
+    let cost_usd = v.get("cost_usd").and_then(|c| c.as_f64());
+    Ok(RunResponse {
+        response,
+        tokens_used: total,
+        cost_usd,
+        usage,
+        ..Default::default()
+    })
+}
+
 /// query_result 载荷 → 结果或错误文本（契约见 cli_ev.h）。
 fn query_reply(v: serde_json::Value) -> Result<serde_json::Value, String> {
     if v.get("ok").and_then(|ok| ok.as_bool()).unwrap_or(false) {
