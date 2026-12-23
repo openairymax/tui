@@ -336,7 +336,26 @@ fn lane_result(raw: &str, final_text: &str, sid: &str) -> Result<RunResponse> {
     if v.get("response").is_none() {
         v["response"] = json!(final_text);
     }
-    serde_json::from_value(v).map_err(|e| anyhow!("终态载荷无法解析：{e}"))
+    // GCCP 交互轮：服务端两键任一为真即进入问答轮（agent_d 同时下发
+    // gccp_need_interaction 与 interaction_required，旧守护进程只有后者）。
+    let need = ["gccp_need_interaction", "interaction_required"]
+        .iter()
+        .any(|k| v.get(*k).and_then(Value::as_bool).unwrap_or(false));
+    if let Some(q) = v.get("gccp_questions") {
+        let parsed = serde_json::from_value::<Vec<crate::client::GccpQuestion>>(q.clone());
+        if parsed.is_err() {
+            // 问题集形态不合法时清空，不让交互轮拖垮整个终态解析。
+            if let Some(o) = v.as_object_mut() {
+                o.remove("gccp_questions");
+            }
+        }
+    }
+    let mut r: RunResponse =
+        serde_json::from_value(v).map_err(|e| anyhow!("终态载荷无法解析：{e}"))?;
+    if need {
+        r.gccp_need_interaction = true;
+    }
+    Ok(r)
 }
 
 /// 失败摘要首行（≤80 字符），与流式工具事件同一口径。
@@ -363,6 +382,24 @@ mod tests {
         let r = lane_result(r#"{"status":"completed"}"#, "", "sess-1").unwrap();
         assert_eq!(r.session_id, "sess-1");
         assert_eq!(r.response, "");
+    }
+
+    /// GCCP 交互轮：旧守护进程只下发 interaction_required，新键两键任一
+    /// 为真都要进入问答轮，问题集完整保留。
+    #[test]
+    fn lane_result_maps_interaction_fields() {
+        let raw = r#"{"status":"paused","interaction_required":true,
+            "gccp_questions":[{"id":"q1","question":"目标语言？","hint":"","required":true}]}"#;
+        let r = lane_result(raw, "", "sess-1").unwrap();
+        assert!(r.gccp_need_interaction);
+        assert_eq!(r.gccp_questions.len(), 1);
+        assert_eq!(r.gccp_questions[0].id, "q1");
+
+        let raw = r#"{"status":"paused","gccp_need_interaction":true,
+            "gccp_questions":"not-an-array"}"#;
+        let r = lane_result(raw, "", "sess-1").unwrap();
+        assert!(r.gccp_need_interaction);
+        assert!(r.gccp_questions.is_empty());
     }
 
     /// 握手后退出的子进程（后端先亡）：空闲期 poll_backend 必须判死、收割、
