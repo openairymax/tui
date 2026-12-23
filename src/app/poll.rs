@@ -260,7 +260,7 @@ impl App {
 
     /// hall 面板（看板/事件流）数据拉取：面板激活时按节拍下发查询帧。
     ///
-    /// 看板 = hall.board（work_hall 持久化实例 + 在线 agent）；
+    /// 看板 = hall.board（hall 事件任务 + 在线 agent）；
     /// 事件流 = hall.stream（全局 gseq 因果序，最新 512 条）。
     /// 观察面读统一走 D-15 query 帧：CLI 同步取值后回 query_result，应答按
     /// id 暂存，本函数摘取后更新面板缓存（不自建 SSE/HTTP 连接）。

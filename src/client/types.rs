@@ -156,7 +156,7 @@ pub struct PendingApproval {
     pub created_at: Option<u64>,
 }
 
-/// 任务看板条目（work_hall 持久化执行实例快照）。
+/// 任务看板条目（hall 事件账本派生的任务快照）。
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
 pub struct HallBoardEntry {

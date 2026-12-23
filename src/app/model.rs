@@ -23,7 +23,7 @@ pub enum ActivePanel {
     Logs,
     Memory,
     Plugins,
-    /// 任务看板（hall.board：work_hall 执行实例 + 在线 agent，实时刷新）
+    /// 任务看板（hall.board：hall 事件任务 + 在线 agent，实时刷新）
     Board,
     /// 事件流（hall.stream：全局 gseq 因果序回放）
     Events,

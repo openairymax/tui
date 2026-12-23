@@ -3,7 +3,7 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// Task board panel (hall.board): work_hall persisted execution instances
+// Task board panel (hall.board): tasks derived from the hall event ledger
 // + live agent roster from agent_d, refreshed on the Beat::Hall beat by
 // app.poll_hall().
 
@@ -453,7 +453,7 @@ fn render_loaded(
     let total = app.board_visible_count();
     if total == 0 {
         prefix.push(Line::from(Span::styled(
-            "  暂无执行实例：运行任务后 work_hall 状态在此展示（$AIRY_HOME/state/work_hall_state.json）。",
+            "  暂无执行实例：运行任务后 hall 事件投影在此展示。",
             Style::default().fg(style::faint()),
         )));
     }
