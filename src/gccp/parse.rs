@@ -100,6 +100,20 @@ pub fn is_confirm(input: &str) -> bool {
     )
 }
 
+/// 用户输入是否为退出任务集准备阶段的指令（GCCP/GRAD）。
+///
+/// 服务端启发式或两段式澄清把一轮普通输入带入任务集准备流程后，用户
+/// 必须能显式退出：否则五问/流程图确认会把后续每条输入都吃成答案，
+/// 正常对话再也发不出去。
+pub fn is_cancel_setup(input: &str) -> bool {
+    let t = input.trim().to_lowercase();
+    let t = t.trim_matches(['！', '!', '。', '.', ' ', '，', ',', '？', '?']);
+    matches!(
+        t,
+        "取消" | "退出" | "放弃" | "取消任务" | "退出任务" | "不做了" | "cancel" | "quit"
+    )
+}
+
 /// 用户输入是否为任务完成指令（触发任务收尾）
 pub fn is_task_done_input(input: &str) -> bool {
     let t = input.trim().to_lowercase();
@@ -108,6 +122,101 @@ pub fn is_task_done_input(input: &str) -> bool {
         t,
         "完成" | "已完成" | "任务完成" | "完毕" | "结束" | "done" | "finish" | "all done"
     )
+}
+
+/// 从 GRAD 输出解析机器可验证完成判据（`[CRITERIA]` 块）。
+///
+/// 返回规范化后的 JSON 数组字符串；块缺失、JSON 非法、条目字段不全或
+/// 无有效条目时返回 None，由服务端判据门禁拒绝进入任务执行。
+pub fn parse_criteria(resp: &str) -> Option<String> {
+    let rest = resp.split_once("[CRITERIA]")?.1;
+    // 弱模型常漏写闭合标签：无 [/CRITERIA] 时取块后全文再定位 JSON 数组。
+    let raw = match rest.split_once("[/CRITERIA]") {
+        Some((body, _)) => body,
+        None => rest,
+    };
+    let raw = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let parsed = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .or_else(|| slice_json(raw))?;
+    let items: Vec<&serde_json::Value> = match &parsed {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        // 弱模型单条判据常省略外层数组，直接输出对象
+        serde_json::Value::Object(_) => vec![&parsed],
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(v) = valid_criterion(item) {
+            out.push(v);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&out).ok()
+}
+
+/// 从带前后说明文字的块中截取 JSON 数组或对象。
+fn slice_json(raw: &str) -> Option<serde_json::Value> {
+    for (open, close) in [('[', ']'), ('{', '}')] {
+        if let (Some(a), Some(b)) = (raw.find(open), raw.rfind(close)) {
+            if a < b {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[a..=b]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 单条判据的字段校验与规范化（与服务端 verifier 判据格式对齐）。
+fn valid_criterion(v: &serde_json::Value) -> Option<serde_json::Value> {
+    let ty = v.get("type")?.as_str()?;
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|x| !x.trim().is_empty())
+    };
+    let mut o = serde_json::Map::new();
+    match ty {
+        "file" => {
+            let path = field("path")?;
+            if !path.starts_with('/') {
+                return None;
+            }
+            o.insert("type".into(), "file".into());
+            o.insert("path".into(), path.into());
+            if let Some(c) = field("contains") {
+                o.insert("contains".into(), c.into());
+            }
+        }
+        "cmd" => {
+            o.insert("type".into(), "cmd".into());
+            o.insert("cmd".into(), field("cmd")?.into());
+        }
+        "service" => {
+            let port = v.get("port")?.as_u64()?;
+            if port == 0 || port > 65535 {
+                return None;
+            }
+            o.insert("type".into(), "service".into());
+            o.insert("port".into(), port.into());
+        }
+        "rpc" => {
+            o.insert("type".into(), "rpc".into());
+            o.insert("daemon".into(), field("daemon")?.into());
+            o.insert("method".into(), field("method")?.into());
+        }
+        _ => return None,
+    }
+    Some(serde_json::Value::Object(o))
 }
 
 /// 剥离 [TASK:DONE] 标记及其所在行（展示用）。

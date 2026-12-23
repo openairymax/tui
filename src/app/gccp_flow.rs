@@ -5,7 +5,6 @@
 //
 // GCCP 任务事实确认与 GRAD 双思考：澄清、计划、确认与收尾。
 
-use super::context::HistoryPolicy;
 use super::*;
 
 impl App {
@@ -21,6 +20,22 @@ impl App {
             "检测到大任务集，进入「任务事实确认」（GCCP）阶段（共 5 问，逐一询问，每问之间我会先思考再提问）。".to_string(),
         );
         self.ask_gccp_round(1);
+    }
+
+    /// 退出任务集准备阶段（GCCP/GRAD）回到普通对话。
+    ///
+    /// 不依赖 Ctrl+X 中止在途请求：准备阶段可能根本没有挂起请求（例如
+    /// 提问失败或用户被门禁带入五问），必须有纯本地出口避免被困住。
+    pub(super) fn abort_task_setup(&mut self, note: &str) {
+        self.gccp_pending = None;
+        self.gccp.reset();
+        self.task_mode = false;
+        self.resume_token = None;
+        self.set_task_state(TaskState::Executing);
+        self.set_task_control(TaskControl::Running);
+        self.set_flow_phase(FlowPhase::Chat);
+        self.add_message(MessageRole::System, note.to_string());
+        self.add_log("INFO", format!("退出任务集准备阶段：{}", note));
     }
 
     /// GCCP 两段式交互第二段（P-A）：处理目标澄清轮的用户作答，携带
@@ -95,15 +110,21 @@ impl App {
         match res {
             Ok(r) => {
                 self.acc_tokens(&r);
-                // 解析本轮问题并存入 GccpState
-                for (n, q) in gccp::parse_questions(&r.response) {
-                    match n {
-                        1 => self.gccp.q1 = q.clone(),
-                        2 => self.gccp.q2 = q.clone(),
-                        3 => self.gccp.q3 = q.clone(),
-                        4 => self.gccp.q4 = q.clone(),
-                        5 => self.gccp.q5 = q.clone(),
-                        _ => {}
+                // 只把本轮问题写入对应槽位：弱模型可能重复输出 Q1，
+                // 不能让后轮输出覆盖已确认的早期问题；编号不匹配时回落到本轮。
+                let parsed = gccp::parse_questions(&r.response);
+                let q = parsed
+                    .iter()
+                    .find(|(n, _)| *n == u32::from(round))
+                    .or_else(|| parsed.first())
+                    .map(|(_, s)| s.clone());
+                if let Some(q) = q {
+                    match round {
+                        1 => self.gccp.q1 = q,
+                        2 => self.gccp.q2 = q,
+                        3 => self.gccp.q3 = q,
+                        4 => self.gccp.q4 = q,
+                        _ => self.gccp.q5 = q,
                     }
                 }
                 self.add_message(MessageRole::Agent, r.response.clone());
@@ -113,7 +134,17 @@ impl App {
                 );
             }
             Err(e) => {
-                self.add_message(MessageRole::System, format!("GCCP 提问失败：{}", e));
+                // 提问失败不能把用户永久留在 GccpRound：该阶段的后续输入
+                // 全被当成问题答案消费，普通对话无法继续。退回对话并如实说明。
+                log::warn!(
+                    "apply_ask_gccp: round={} 提问失败，退出任务集：{}",
+                    round,
+                    e
+                );
+                self.abort_task_setup(&format!(
+                    "GCCP 提问失败：{}。已退出任务集并回到普通对话，可重新发送你的需求。",
+                    e
+                ));
             }
         }
     }
@@ -155,13 +186,30 @@ impl App {
         match res {
             Ok(r) => {
                 self.acc_tokens(&r);
-                self.gccp.grad_plan = r.response.trim().to_string();
+                let plan = r.response.trim().to_string();
+                if plan.is_empty() {
+                    self.gccp.grad_plan.clear();
+                    self.gccp.dag = None;
+                    self.gccp.criteria = None;
+                    self.gccp.init_node_states();
+                    self.add_message(
+                        MessageRole::System,
+                        "GRAD 生成失败：模型未返回流程图，请输入修改意见或输入「确认」重试。"
+                            .to_string(),
+                    );
+                    log::warn!("apply_grad_plan: 空响应，保留 GradConfirm 等待重试");
+                    return;
+                }
+                self.gccp.grad_plan = plan;
                 // 结构化 DAG 依赖图：解析 [DAG] 块（失败降级为纯文本流程图，不影响流程）
                 if let Some(dag) = gccp::parse_dag(&r.response) {
                     self.gccp.dag = Some(dag);
                 } else {
                     self.gccp.dag = None;
                 }
+                // 结构化判据：解析 [CRITERIA] 块，随执行轮 success_criteria
+                // 透传；无有效条目为 None，由服务端判据门禁拒绝进入执行
+                self.gccp.criteria = gccp::parse_criteria(&r.response);
                 // 节点状态数组随 DAG 就绪（mark_all_running/done 才有载体，
                 // 2.3.9 层级可视化：Executing 阶段逐节点着色）
                 self.gccp.init_node_states();
@@ -172,10 +220,19 @@ impl App {
                         .to_string(),
                 );
                 log::info!(
-                    "apply_grad_plan: GRAD 已生成（grad_plan_len={}，dag={}）",
+                    "apply_grad_plan: GRAD 已生成（grad_plan_len={}，dag={}，criteria={}）",
                     self.gccp.grad_plan.len(),
-                    self.gccp.dag.as_ref().map(|d| d.node_count()).unwrap_or(0)
+                    self.gccp.dag.as_ref().map(|d| d.node_count()).unwrap_or(0),
+                    self.gccp.criteria.is_some()
                 );
+                if self.gccp.criteria.is_none() {
+                    self.add_message(
+                        MessageRole::System,
+                        "流程图未包含可自动验证的完成判据；确认执行时将被判据门禁拒绝，\
+                         请先输入修改意见补充可验证的验收标准（文件/命令/服务/接口）。"
+                            .to_string(),
+                    );
+                }
             }
             Err(e) => {
                 self.add_message(MessageRole::System, format!("GRAD 生成失败：{}", e));
@@ -206,26 +263,27 @@ impl App {
             // 节点进入执行中（P2-C：Executing 阶段 DAG 持续渲染）
             self.gccp.mark_all_running();
 
-            // 注入目标 + 已确认事实 + 流程图，LLM 开始执行。
-            // C-15：执行轮走统一任务编排入口 task.submit_stream（与 CLI 同源），
-            // 由服务端模式裁决 + GCCP 门禁放行；客户端携带 gccp_confirmed
-            // （用户已在本阶段确认），计划/子目标/状态经 plan/step/task_state
-            // 事件回传渲染——不再依赖正文 [MODE:TASK] 标记或客户端 agent spec。
-            let prompt = gccp::build_execute_prompt(&self.gccp);
-            // 执行轮同样携带对话历史（GCCP 确认过程），编排分支可引用上下文
-            // （0.1.18 B1：Full 策略——任务确认链完整性优先，边界标记包裹）
-            let history = self.build_history_messages(&prompt, input, HistoryPolicy::Full);
+            // C-15：执行轮走统一任务编排入口 task.submit_stream（与 CLI 同源）。
+            // goal 只送原始目标 + 已确认事实，不拼 GRAD 全文——计划由服务端
+            // think_d 统一生成并注入 system，避免执行 prompt 污染规划节点；
+            // 结构化判据经 success_criteria 下发，由服务端判据门禁与
+            // verifier 复核（客户端不携带无判据的执行请求）。
+            let prompt = gccp::build_task_goal(&self.gccp);
+            let criteria = self.gccp.criteria.clone();
+            let history = None;
             self.start_run_stream_pending(
                 PendingKind::GradConfirm { confirmed: true },
                 &prompt,
                 history,
                 None,
+                criteria.as_deref(),
             );
         } else {
             // 用户反馈 → LLM 修订流程图（修订轮不走 agent 编排，保持对话式修订）
             let prompt = format!(
                 "用户对任务流程图（GRAD）的反馈：{}\n请基于反馈修订流程图，以 [GRAD] 开头，\
-                 包含任务目标、执行步骤与验收标准。",
+                 包含任务目标、执行步骤与验收标准；同时给出更新后的 [DAG] 与 \
+                 [CRITERIA] 结构化块（格式与首次生成一致）。",
                 input
             );
             self.dispatch(PendingKind::GradConfirm { confirmed: false }, &prompt);
@@ -260,7 +318,10 @@ impl App {
                     }
                     // C-17：判据门禁——无判据的任务不启动（零引擎/零工具调用）。
                     if let Some(nc) = r.needs_criteria.clone() {
+                        // 门禁未进入执行：回到流程图确认阶段（保留 GRAD
+                        // 全文与目标），用户可修订补充判据后重新确认
                         self.show_needs_crit(&nc);
+                        self.gccp.init_node_states();
                         return;
                     }
                     // C-14-07：预算暂停先于「任务完成」判定——引擎的预算
@@ -284,6 +345,9 @@ impl App {
                     }
                 } else {
                     self.gccp.grad_plan = r.response.trim().to_string();
+                    self.gccp.dag = gccp::parse_dag(&r.response);
+                    self.gccp.criteria = gccp::parse_criteria(&r.response);
+                    self.gccp.init_node_states();
                     self.add_message(MessageRole::Agent, r.response.clone());
                     self.add_message(
                         MessageRole::System,

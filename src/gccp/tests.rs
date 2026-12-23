@@ -99,7 +99,15 @@ fn prompts_use_correct_rounds() {
     assert!(build_qn_prompt(&s2, 2).contains("A1: 部署系统"));
     assert!(build_qn_prompt(&s2, 5).contains("Q5:"));
     assert!(build_grad_prompt(&s).contains("[GRAD]"));
-    assert!(build_execute_prompt(&s).contains("已确认事实"));
+    assert!(build_grad_prompt(&s).contains("[CRITERIA]"));
+    let sg = GccpState {
+        goal: "写文件 ok".into(),
+        ..Default::default()
+    };
+    let gp = build_grad_prompt(&sg);
+    assert!(gp.contains("任务目标（用户原始请求）"));
+    assert!(gp.contains("写文件 ok"));
+    assert!(gp.contains("不是生成文档本身"));
 }
 
 #[test]
@@ -284,4 +292,85 @@ fn task_state_terminal_and_blocked_sets() {
     assert!(!TaskState::Executing.is_terminal());
     assert!(!TaskState::Executing.is_blocked());
     assert!(!TaskState::Paused.is_terminal());
+}
+
+#[test]
+fn parse_criteria_validates_and_normalizes() {
+    let resp = "[GRAD]\n步骤\n[CRITERIA]\n\
+        [{\"type\":\"file\",\"path\":\"/tmp/out.txt\",\"contains\":\"ok\"},\
+        {\"type\":\"cmd\",\"cmd\":\"true\"},\
+        {\"type\":\"service\",\"port\":8080},\
+        {\"type\":\"rpc\",\"daemon\":\"agent_d\",\"method\":\"agent.health\"}]\n[/CRITERIA]";
+    let c = parse_criteria(resp).expect("criteria");
+    let arr: serde_json::Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 4);
+    assert_eq!(arr[0]["path"], "/tmp/out.txt");
+}
+
+#[test]
+fn parse_criteria_rejects_invalid_entries() {
+    // 相对路径、缺字段、未知类型、空数组、无块均为 None
+    let bad = "[CRITERIA][{\"type\":\"file\",\"path\":\"rel.txt\"},\
+               {\"type\":\"cmd\"},{\"type\":\"x\"}] [/CRITERIA]";
+    assert!(parse_criteria(bad).is_none());
+    assert!(parse_criteria("[CRITERIA][]\n[/CRITERIA]").is_none());
+    assert!(parse_criteria("[CRITERIA]not-json[/CRITERIA]").is_none());
+    assert!(parse_criteria("无判据块").is_none());
+}
+
+#[test]
+fn parse_criteria_tolerates_missing_closing_tag() {
+    // 弱模型常漏写 [/CRITERIA] 或尾随说明文字
+    let resp = "[CRITERIA]\n[{\"type\":\"file\",\"path\":\"/tmp/ok.txt\",\"contains\":\"ok\"}]\n\
+        以上为判据";
+    let c = parse_criteria(resp).expect("criteria");
+    let arr: serde_json::Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(arr[0]["path"], "/tmp/ok.txt");
+}
+
+#[test]
+fn parse_criteria_accepts_single_object() {
+    // 弱模型单条判据省略外层数组直接输出对象（实机 GRAD 响应形态）
+    let resp = "[CRITERIA]\n\
+        {\"type\":\"file\",\"path\":\"/tmp/ok.txt\",\"contains\":\"ok\"}\n\
+        [/CRITERIA]";
+    let c = parse_criteria(resp).expect("单对象应视为单条判据");
+    let arr: serde_json::Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 1);
+    assert_eq!(arr[0]["path"], "/tmp/ok.txt");
+    assert_eq!(arr[0]["contains"], "ok");
+}
+
+#[test]
+fn task_goal_keeps_facts_without_grad_text() {
+    let s = GccpState {
+        goal: "生成报告".into(),
+        q1: "输出路径".into(),
+        a1: "/tmp/r.txt".into(),
+        grad_plan: "[GRAD]\n请按照已确认的流程图开始执行任务".into(),
+        ..Default::default()
+    };
+    let goal = build_task_goal(&s);
+    assert!(goal.starts_with("生成报告"));
+    assert!(goal.contains("已确认事实"));
+    assert!(!goal.contains("请按照已确认的流程图"));
+}
+
+/// 退出任务集准备阶段的指令识别：用户被带入 GCCP/GRAD 后必须有出口。
+#[test]
+fn cancel_setup_recognizes_exit_words() {
+    for s in [
+        "取消",
+        "退出",
+        "放弃",
+        "取消任务",
+        "Cancel",
+        " quit ",
+        "取消？",
+    ] {
+        assert!(is_cancel_setup(s), "应识别为退出指令: {}", s);
+    }
+    for s in ["确认", "你好", "打开火狐", "取消订单"] {
+        assert!(!is_cancel_setup(s), "不应识别为退出指令: {}", s);
+    }
 }

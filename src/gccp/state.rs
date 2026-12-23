@@ -159,6 +159,8 @@ pub struct GccpState {
     pub grad_plan: String,
     /// GRAD 结构化 DAG（由 [DAG] 块解析，用于可视化；解析失败时为 None）
     pub dag: Option<TaskDag>,
+    /// GRAD 机器可验证判据（由 [CRITERIA] 块解析的 JSON 数组；无有效条目时为 None）
+    pub criteria: Option<String>,
     /// DAG 节点执行状态（顺序与 dag.nodes 一致；无 dag 时为空数组）
     pub node_states: Vec<NodeState>,
 }

@@ -475,6 +475,18 @@ impl App {
             self.resume_token = None;
         }
 
+        // 任务集准备阶段（GCCP/GRAD）允许用户显式退出：否则五问/确认会
+        // 吞掉后续所有输入，普通对话无法继续。取消指令不进入问题流程。
+        if gccp::is_cancel_setup(&input)
+            && matches!(
+                self.flow_phase,
+                FlowPhase::GccpRound(_) | FlowPhase::GccpClarify | FlowPhase::GradConfirm
+            )
+        {
+            self.abort_task_setup("已取消任务准备，回到普通对话。");
+            return Ok(());
+        }
+
         // 记录输入历史（Alt+↑/↓ 浏览；去重，最新在后）
         self.push_history(&input);
 
@@ -608,12 +620,20 @@ impl App {
                 text.push_str(&format!("判据示例：{}。", shown.join("、")));
             }
         }
+        if self.task_mode {
+            // 任务模式的判据门禁：停在流程图确认阶段，用户可输入修改意见
+            // 补充判据后重新确认，不退回对话（否则重提会再触发目标门禁）。
+            text.push_str("请基于任务流程图补充可验证的验收标准（输入修改意见），再重新确认。");
+            log::info!("apply_chat_result: needs_criteria 门禁，保持流程图确认阶段");
+            self.add_message(MessageRole::System, text);
+            self.set_flow_phase(FlowPhase::GradConfirm);
+            return;
+        }
         text.push_str("请说明期望的文件、命令或服务状态后重新提交。");
         log::info!("apply_chat_result: needs_criteria 门禁，退回对话补充判据");
         self.set_flow_phase(FlowPhase::Chat);
         self.add_message(MessageRole::System, text);
     }
-
 }
 
 /// D-12：从 agent.turns 应答中取最近一条 paused 回合的续跑令牌。

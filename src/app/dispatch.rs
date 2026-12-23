@@ -136,14 +136,15 @@ impl App {
     }
 
     /// 发起任务执行轮（C-15 统一入口）：GRAD 确认后带 `mode="task"` 与
-    /// `gccp_confirmed=true` 通过服务端目标门禁；计划/子目标/状态迁移由
-    /// 事件投影上屏，不再依赖正文 [MODE:TASK] 标记。
+    /// `gccp_confirmed=true` 通过服务端目标门禁；结构化判据经
+    /// `success_criteria` 下发，由服务端判据门禁与 verifier 复核。
     pub(super) fn start_run_stream_pending(
         &mut self,
         kind: PendingKind,
         prompt: &str,
         history: Option<serde_json::Value>,
         gccp_answers: Option<String>,
+        success_criteria: Option<&str>,
     ) {
         self.start_turn(
             kind,
@@ -151,6 +152,7 @@ impl App {
             TurnArgs {
                 messages: history,
                 gccp_answers,
+                success_criteria: success_criteria.map(str::to_string),
                 confirmed: true,
                 mode: Some("task"),
                 ..TurnArgs::default()

@@ -27,6 +27,8 @@ pub(super) struct TurnArgs {
     pub gccp_answers: Option<String>,
     /// agent 编排 spec（任务执行场景由 gateway 走 spawn+invoke）
     pub agent: Option<Value>,
+    /// GRAD 结构化完成判据（JSON 数组文本；服务端判据门禁与 verifier 复核）
+    pub success_criteria: Option<String>,
     /// 已确认任务的继续执行标记（GCCP 通过后重提同一 prompt）
     pub confirmed: bool,
     /// 显式运行模式（task 等）；续跑固定按 task 下发
@@ -143,6 +145,11 @@ impl App {
         }
         if let Some(a) = &args.agent {
             opts.insert("agent".into(), a.clone());
+        }
+        if let Some(c) = &args.success_criteria {
+            // 判据按 JSON 数组下发；解析失败降级为原文字符串，交由服务端拒绝
+            let v = serde_json::from_str::<Value>(c).unwrap_or_else(|_| json!(c));
+            opts.insert("success_criteria".into(), v);
         }
         if let Some(tok) = &args.resume {
             // 续跑=已确认任务的继续执行，与 CLI 续跑入口同一语义

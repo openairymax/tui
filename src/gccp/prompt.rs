@@ -48,32 +48,47 @@ pub fn build_qn_prompt(state: &GccpState, round: u8) -> String {
 
 /// GRAD（任务流程图确认）生成提示词（基于全部 5 项事实）
 pub fn build_grad_prompt(state: &GccpState) -> String {
+    // 显式给出原始任务目标：弱模型容易把“生成 GRAD 文档”当成任务本身。
     format!(
-        "「任务事实确认」已全部完成，5 项事实如下：\n{}\n\n\
-         请生成「任务流程图确认」（GRAD）文档，以 [GRAD] 开头，包含三部分：\n\
-         1. 任务目标（一句话，基于已确认事实）\n\
-         2. 执行步骤（Step 1..N，每步含前置条件、动作、输出）\n\
-         3. 验收标准（可验证的完成条件）\n\
-         用户将据此确认是否开始执行。\n\n\
-         除 [GRAD] 文本外，必须额外输出结构化任务依赖图（DAG），格式如下（严格 JSON）：\n\
+        "任务目标（用户原始请求）：\n{goal}\n\n\
+         已确认事实（{answered} 项）：\n{facts}\n\
+         请为以上任务目标生成执行计划（这是任务的执行流程，不是生成文档本身），\
+         严格按以下三个块输出，三块都必须出现：\n\n\
+         [GRAD]\n\
+         任务目标：一句话\n\
+         执行步骤：\n\
+         1. 动作\n\
+         2. 动作\n\
+         验收标准：可验证的完成条件\n\
+         [/GRAD]\n\n\
          [DAG]\n\
-         {{\"nodes\":[{{\"id\":\"n1\",\"label\":\"步骤一动作\"}},{{\"id\":\"n2\",\"label\":\"步骤二动作\"}}],\
+         {{\"nodes\":[{{\"id\":\"n1\",\"label\":\"动作\"}},{{\"id\":\"n2\",\"label\":\"动作\"}}],\
          \"edges\":[{{\"from\":\"n1\",\"to\":\"n2\"}}]}}\n\
-         [/DAG]\n\
-         - nodes 的 id 从 n1 起递增，label 为步骤一句话动作（≤24 字）\n\
-         - edges 表达依赖：from 完成是 to 开始的前置条件；无依赖关系的步骤可并行（同层）\n\
-         - DAG 必须与上述执行步骤一致，包含全部步骤及其依赖关系\n",
-        state.facts()
+         [/DAG]\n\n\
+         [CRITERIA]\n\
+         [{{\"type\":\"file\",\"path\":\"/绝对路径\",\"contains\":\"期望内容\"}}]\n\
+         [/CRITERIA]\n\n\
+         要求：\n\
+         - [DAG] 节点与 [GRAD] 执行步骤一致，id 从 n1 递增，label ≤24 字，edges 表达依赖\n\
+         - [CRITERIA] 至少 1 条（无可行判据时输出 []），仅允许 type=file（path 绝对路径，contains 可选）、\
+         cmd（cmd 可执行命令）、service（port 端口号）、rpc（daemon 与 method 非空）\n\
+         - 判据必须可由程序自动取证，用于验证任务目标中的实际结果\n",
+        goal = state.goal.trim(),
+        answered = state.answered(),
+        facts = state.facts()
     )
 }
 
-/// 拼接执行阶段的上下文（目标 + 事实 + 流程图）
-pub fn build_execute_prompt(state: &GccpState) -> String {
-    format!(
-        "【任务目标】\n{}\n\n【已确认事实】\n{}\n【任务流程图（已确认）】\n{}\n\n\
-         请按照已确认的流程图开始执行任务，每一步完成后简要汇报进展。",
-        state.goal,
-        state.facts(),
-        state.grad_plan
-    )
+/// 执行轮提交的任务目标（原始目标 + 已确认事实）。
+///
+/// GRAD 流程图与判据分别由执行轮的其他通道承载：DAG 由服务端 think_d
+/// 统一规划并注入 system，判据经 success_criteria 透传。把流程图全文与
+/// 「按流程图执行」指令拼进 goal 会污染服务端规划节点与检索上下文。
+pub fn build_task_goal(state: &GccpState) -> String {
+    let goal = state.goal.trim();
+    let facts = state.facts();
+    if facts.trim().is_empty() {
+        return goal.to_string();
+    }
+    format!("{goal}\n\n已确认事实：\n{}", facts.trim_end())
 }
