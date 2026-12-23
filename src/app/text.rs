@@ -61,7 +61,8 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  Alt+L       - 打开正文可见区第一个链接（点击链接的键盘等价物）".to_string(),
         "  Ctrl+M      - 鼠标捕获开关（默认开：点击/拖选/滚轮可用；关：回归终端文本选择）"
             .to_string(),
-        "                鼠标滚轮 Shift 翻页 / Ctrl 单行".to_string(),
+        "                鼠标滚轮 Shift 翻页 / Ctrl 单行；点击会话 tab 切换、".to_string(),
+        "                点击/拖动正文右侧滚动条定位、点击卡片/链接与拖选复制".to_string(),
         "  Alt+K       - 键位模式切换（vi/emacs；vi 下 Tab 聚焦正文后 j/k/g/G 导航，".to_string(),
         "                Ctrl+D/U 半页；AIRY_TUI_KEYMAP 可设启动默认）".to_string(),
         "  Enter       - 发送消息".to_string(),

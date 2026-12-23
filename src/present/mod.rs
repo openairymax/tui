@@ -56,6 +56,8 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // 命中几何每帧重建（X5-07a）：早退路径（向导/过小/会话视图）不留旧快照，
     // 否则下一帧的点击会打到已经不存在的分区。
     app.shell = crate::engine::hit::Shell::default();
+    // 细粒度命中表同理（X5-07c）：每帧按真实落格重建，早退不留旧 tab/轨道。
+    app.hits.clear();
     // 正文落格同理：卡片/链接几何只对刚渲染的那一帧有效，早退或换面板
     // 后不得残留（否则点击会命中已经不存在的卡/链）。
     app.card_rows.clear();
@@ -159,7 +161,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(main_area);
-        render_tab_bar(f, tab_layout[0], &view);
+        render_tab_bar(f, tab_layout[0], &view, app);
         panels::chat::render(f, tab_layout[1], app);
     } else {
         match app.active_panel {

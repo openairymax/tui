@@ -32,7 +32,7 @@ use ratatui::TerminalOptions;
 use std::io::{self, IsTerminal};
 use std::time::{Duration, Instant};
 
-use crate::app::{ActivePanel, App};
+use crate::app::{ActivePanel, App, Press};
 use crate::budget::FIRST_FRAME_BUDGET_MS;
 use crate::engine::boot::Boot;
 use crate::engine::sched::{Beat, Cfg, Lane, Sched};
@@ -477,6 +477,8 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
     let mut frame_log = engine::framelog::FrameLog::from_env();
     // §6.1 #1：首帧耗时只上报一次；超预算告警，不阻塞、不重试。
     let mut first_drawn = false;
+    // X5-07c：左键按住滚动轨道期间进入轨道拖动态；不在拖动态时拖动走拖选。
+    let mut drag_track = false;
 
     // 0.1.18 A 轨 §5A.3 W3：L5 合成层持有者。全仓唯一成帧出口在此收敛，
     // 不再直调 terminal.draw。失效时刻由调度层给出——输入事件、节拍到期或
@@ -781,17 +783,32 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
                         }
                     }
                     // 左键点击（X5-07/11）：命中事实来自上一帧的落格快照，
-                    // 决议点击与键盘 y/a/n 共用动作表落地。
+                    // 决议点击与键盘 y/a/n 共用动作表落地。细粒度控件优先
+                    // （X5-07c）：tab 胶囊与滚动轨道先于外壳分区判定，避免
+                    // 在 tab/轨道上误起文本选区。
                     MouseEventKind::Down(event::MouseButton::Left) => {
-                        click(app, m);
-                        sel_begin(app, m.column, m.row);
+                        match app.mouse_press(m.column, m.row) {
+                            Press::Pass => {
+                                click(app, m);
+                                sel_begin(app, m.column, m.row);
+                            }
+                            Press::Tab => {}
+                            Press::Track => drag_track = true,
+                        }
                     }
-                    // 拖选（X5-10a）：坐标按正文区钳位，拖出视口不丢选区。
+                    // 拖选（X5-10a）：坐标按正文区钳位，拖出视口不丢选区；
+                    // 轨道拖动态（X5-07c）下改为跟随指针定位滚动位置。
                     MouseEventKind::Drag(event::MouseButton::Left) => {
-                        sel_drag(app, m.column, m.row);
+                        if drag_track {
+                            app.mouse_drag(m.row);
+                        } else {
+                            sel_drag(app, m.column, m.row);
+                        }
                     }
-                    // 抬起（X5-10b）：有实际位移才复制，单击不触发。
+                    // 抬起（X5-10b）：有实际位移才复制，单击不触发；同时结束
+                    // 轨道拖动态，下次拖动回到拖选。
                     MouseEventKind::Up(event::MouseButton::Left) => {
+                        drag_track = false;
                         sel_finish(app);
                     }
                     _ => {}

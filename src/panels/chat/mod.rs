@@ -100,6 +100,14 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             width: 1,
             height: area.height,
         };
+        // 滚动轨道命中（X5-07c）：几何与绘制同源，点击/拖动按行换算距顶偏移。
+        app.hits.push(
+            crate::engine::hit::Zone::Scroll {
+                total: frame.total,
+                viewport,
+            },
+            crate::engine::hit::Area::new(sb_area.x, sb_area.y, sb_area.width, sb_area.height),
+        );
         let mut state = ScrollbarState::new(frame.total)
             .position(frame.from_top)
             .viewport_content_length(viewport);

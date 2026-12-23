@@ -44,6 +44,7 @@ mod input;
 mod lane;
 mod mode;
 mod model;
+mod mouse;
 mod page;
 mod panel;
 mod pipeline;
@@ -65,6 +66,7 @@ pub(crate) use daemonlog::log_dir;
 pub(crate) use health::dep_cn;
 pub use mode::{sanitize_reply, ModeMarker, StreamSanitizer};
 pub use model::*;
+pub(crate) use mouse::Press;
 use pipeline::*;
 pub use search::Search;
 use text::*;
@@ -144,6 +146,9 @@ pub struct App {
     pub(crate) focus_ring: crate::engine::focus::Focus,
     /// 外壳几何快照（0.1.21 X5-07）：渲染每帧回写，命中测试只读同一份事实。
     pub(crate) shell: crate::engine::hit::Shell,
+    /// 细粒度命中表（0.1.21 X5-07c）：会话 tab 胶囊与对话滚动轨道每帧落格，
+    /// 与 `shell` 同生命周期重建；事件侧只查表，不反推布局。
+    pub(crate) hits: crate::engine::hit::HitMap,
     /// 拖选状态（0.1.21 X5-10a）：端点坐标相对正文区，不随终端绝对位置漂移。
     pub(crate) select: crate::engine::select::Select,
     /// 可见正文纯文本快照（X5-10b）：渲染每帧回写，与落格几何同源，

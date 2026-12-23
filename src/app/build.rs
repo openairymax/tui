@@ -52,6 +52,7 @@ impl App {
             keymap: crate::engine::keymap::Mode::from_env(),
             focus_ring: crate::engine::focus::Focus::new(),
             shell: crate::engine::hit::Shell::default(),
+            hits: crate::engine::hit::HitMap::default(),
             select: crate::engine::select::Select::default(),
             sel_lines: Vec::new(),
             sel_area: None,

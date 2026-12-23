@@ -20,15 +20,28 @@ use ratatui::{
 
 /// 会话 tab 栏（2026-08-21 多会话）：`1 标题 | 2 标题 …` 胶囊。
 /// 当前 tab 高亮（主色底 + 反色字），其余弱化；Alt+1..9 切换 · Ctrl+T 新建。
-pub(super) fn render_tab_bar(f: &mut Frame, area: Rect, view: &SessionView) {
+pub(super) fn render_tab_bar(f: &mut Frame, area: Rect, view: &SessionView, app: &mut App) {
     let mut spans: Vec<Span> = vec![Span::styled(" ", Style::default())];
+    // 命中登记（X5-07c）：按实际落格推进 x，标题宽度走 grid 同一口径，全角
+    // 标题不会让命中区与胶囊错位；右缘被裁的胶囊按可见宽度登记。
+    let right = area.right();
+    let mut x = area.x.saturating_add(1);
     for (i, tab) in view.tabs().iter().enumerate() {
         let active = view.active_index() == i;
         // 胶囊标题预算 16 列：按显示宽度裁决，否则全角标题会撑破 tab 栏
         // （一个汉字占 2 列，按字符取 16 实占 32 列，后续 tab 被挤出屏幕）。
         let title = grid::clip(tab.title(), 16);
+        let label = format!(" {} {} ", i + 1, title);
+        let w = grid::width(label.as_str()) as u16;
+        if x < right {
+            app.hits.push(
+                crate::engine::hit::Zone::Tab { n: i + 1 },
+                crate::engine::hit::Area::new(x, area.y, (right - x).min(w), area.height),
+            );
+        }
+        x = x.saturating_add(w).saturating_add(2);
         spans.push(Span::styled(
-            format!(" {} {} ", i + 1, title),
+            label,
             Style::default()
                 .fg(if active {
                     style::on_color()
