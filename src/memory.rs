@@ -22,15 +22,14 @@
 // 这正是"CLI 核心 / TUI 增强"决策下必须消除的存储分叉。本模块随 0.1.16
 // 架构改造收敛为网关单后端（依据 0.1.9 §7 W4「记忆面板统一为 gateway」）。
 
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod parse;
-use parse::{parse_recent, parse_ts};
 pub(crate) use parse::{epoch_to_iso, md_str, parse_metadata};
+use parse::{parse_recent, parse_ts};
 
 /// 镜像保留上限（渲染/召回窗口；网关侧容量由 mem_d 自行管理）。
 ///
@@ -359,7 +358,7 @@ impl ConversationMemory for MirrorMemory {
         let rec = MemoryRecord {
             role: role.to_string(),
             content: content.to_string(),
-            timestamp: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            timestamp: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
             tags: tags.to_string(),
             reasoning: None,
             conv: conv.map(str::to_string),
