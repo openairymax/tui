@@ -9,8 +9,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::{
-    layout::{Alignment, Rect},
-    style::{Color, Modifier, Style},
+    layout::Rect,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
@@ -18,146 +18,22 @@ use ratatui::{
 
 use crate::app::App;
 use crate::client::{HallBoard, HallBoardEntry};
-use crate::engine::comp::table::{Column, Table};
+use crate::engine::comp::table::Table;
 use crate::engine::comp::tree::{Node, Tree};
-use crate::engine::comp::{Act, Component, Input, Size, Width};
+use crate::engine::comp::{Act, Component, Input, Size};
 use crate::engine::grid;
 use crate::engine::hit::Area;
 use crate::style;
+
+mod columns;
+pub(crate) use columns::state_rank;
+use columns::{columns, state_cn, state_of};
 
 /// 看板单屏物化行数上限：渲染只取前 MAX_BOARD_ROWS 条，选中行与 Enter
 /// 详情也必须收敛到该窗口内，否则光标越界后高亮消失、Enter 打开屏外
 /// 条目（与 app/panel.rs 光标移动共用同一上限）。
 /// 0.1.19 L7：界值收敛到 budget.rs 单一来源，此处仅保留调用路径。
 pub(crate) use crate::budget::MAX_BOARD_ROWS;
-
-/// 状态图标（2.3.10 细化：执行/等待/调度/完成/失败/取消各自独立图示）
-fn state_icon(state: &str) -> &'static str {
-    match state {
-        "completed" => "✓",
-        "running" => "▶",
-        "pending" => "○",
-        "scheduled" => "◷",
-        "failed" => "✗",
-        "canceled" => "⊘",
-        _ => "•",
-    }
-}
-
-/// 状态语义色（与 C 版 cli_panel_state_color 对齐）
-fn state_color(state: &str) -> Color {
-    match state {
-        "completed" => style::success(),
-        "failed" | "canceled" => style::danger(),
-        "running" | "pending" | "scheduled" => style::warning(),
-        _ => style::dim(),
-    }
-}
-
-/// 8 格块状进度条（▰ 已填充 / ▱ 未填充；单行面板保持紧凑，视觉更清晰）
-fn mini_bar(prog: f64) -> String {
-    let p = prog.clamp(0.0, 1.0);
-    let filled = (p * 8.0).round() as usize;
-    let mut s = String::new();
-    for i in 0..8 {
-        s.push(if i < filled { '▰' } else { '▱' });
-    }
-    s
-}
-
-/// 状态分组优先级（2.3.10 排序编排：执行中 → 等待/调度 → 完成 → 失败/取消，
-/// 组内保持最新在前，视觉上"进行中的事最醒目"）。
-/// pub(crate)：app.rs 的 board_selected_exec 必须与渲染用同一排序，
-/// 否则高亮行与 Enter 详情错位（混合状态时渲染按 rank 分组、详情按
-/// 时间倒序取索引 → 选中/回放的不是同一条任务）。
-pub(crate) fn state_rank(state: &str) -> u8 {
-    match state {
-        "running" => 0,
-        "pending" | "scheduled" => 1,
-        "completed" => 2,
-        "failed" | "canceled" => 3,
-        _ => 4,
-    }
-}
-
-fn state_of(e: &HallBoardEntry) -> &str {
-    if e.state.is_empty() {
-        "unknown"
-    } else {
-        &e.state
-    }
-}
-
-fn pct(e: &HallBoardEntry) -> u64 {
-    (e.progress * 100.0).round() as u64
-}
-
-/// 看板列声明（X3-07a）：原有 24/12 列两处写死槽宽由 table 的 Min/Max
-/// 约束取代，宽度按可用空间求解，窄屏下不再右溢（IS-34）。
-pub(crate) fn columns() -> Vec<Column<HallBoardEntry>> {
-    vec![
-        Column::new(
-            Width::Min(12),
-            Alignment::Left,
-            |e| {
-                (
-                    format!("{} {}", state_icon(state_of(e)), e.workflow_name),
-                    Style::default().fg(style::text()),
-                )
-            },
-            |e| e.workflow_name.to_lowercase(),
-        ),
-        Column::new(
-            Width::Max(12),
-            Alignment::Left,
-            |e| {
-                (
-                    state_of(e).to_string(),
-                    Style::default().fg(state_color(state_of(e))),
-                )
-            },
-            // 键只含分组 rank：等值键由稳定排序保持「组内最新在前」
-            |e| format!("{:02}", state_rank(state_of(e))),
-        ),
-        Column::new(
-            Width::Max(14),
-            Alignment::Right,
-            |e| {
-                (
-                    format!("{} {:>3}%", mini_bar(e.progress), pct(e)),
-                    Style::default().fg(style::accent()),
-                )
-            },
-            |e| format!("{:03}", pct(e)),
-        ),
-        Column::new(
-            // 末列吸收余量（X3-07a）：右对齐，余量体现为左侧留白，
-            // 与「列宽之和恰好铺满」的旧观感一致，但不再右溢。
-            Width::Flex(1),
-            Alignment::Right,
-            |e| {
-                (
-                    format!("#{}", e.task_id),
-                    Style::default().fg(style::faint()),
-                )
-            },
-            |e| format!("{:020}", e.task_id),
-        ),
-    ]
-}
-
-/// 状态中文标签（头部过滤提示用）
-fn state_cn(state: &str) -> &'static str {
-    match state {
-        "completed" => "完成",
-        "running" => "执行中",
-        "pending" => "待处理",
-        "scheduled" => "已调度",
-        "failed" => "失败",
-        "canceled" => "已取消",
-        _ => "未知",
-    }
-}
 
 /// 头部摘要行：实例/Agent 计数、过滤状态与在线状态。
 fn filter_line(app: &App, entry_count: usize, agent_count: usize) -> Line<'static> {

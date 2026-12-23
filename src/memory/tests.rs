@@ -6,6 +6,7 @@
 // 记忆模块单测：镜像顺序、召回语义、CLI 整轮还原、会话归属（D-14）与
 // 模式标记解析。TUI 侧只读（X1-28a：写入口 = 0），夹具经 seed 注入。
 
+use super::parse::{parse_ts, split_cli_turn};
 use super::*;
 
 #[test]
