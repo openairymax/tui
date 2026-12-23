@@ -437,6 +437,12 @@ pub struct App {
     chain_pending: Option<bool>,
     /// /chain 请求的任务 id（" " 空串 = 任务列表，非空 = 该任务决策链）
     chain_task: String,
+    /// D-13：启动恢复探测在途（agent.turns 查询帧，静默落地）
+    pub(super) restore_q: bool,
+    /// C-15：凭 run_id 回放账本时间线在途（hall.replay 查询帧，静默落地）
+    pub(super) restore_timeline_q: bool,
+    /// C-15：在途回放对应的 run_id（应答到达时用于落定提示）
+    pub(super) restore_run_id: Option<String>,
     /// 运维命令在途状态（/daemons 聚合或通用单方法；cmd_* 发起，poll_ops 推进）。
     ops_q: Option<command::OpsStage>,
     /// 运维命令的展示标签（方法名，错误渲染用）

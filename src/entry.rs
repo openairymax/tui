@@ -380,8 +380,9 @@ async fn run_tui(cli: &Cli, boot: &Boot) -> Result<engine::exit::Code> {
     // 消息正文的唯一权威在 mem_d；历史由主循环在水合就绪后按 conv 回填。
     // 文件缺失/损坏保持单 tab（对话仍可从 mem_d 还原）。
     app.restore_tabs();
-    // D-13-04：任务态从 task_state.json 独立恢复（阻断态才提示三选）。
-    app.restore_task_state();
+    // D-13-04：任务态从服务端 agent.turns 恢复（阻断态才提示三选）。
+    // C-15：同时凭 run_id 回放账本时间线，还原关闭前的任务进展。
+    app.probe_restore_task_state();
 
     // ── Phase 3c: 项目上下文文件机制（AGENTS.md / CLAUDE.md 等价物，P1）──
     let project_dir = cli.project.as_ref().map(std::path::PathBuf::from);
@@ -585,6 +586,7 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
         // 启动期连接探测结果消费（§6.1 #1）：晚到即热修正连接态，不阻塞首绘。
         app.poll_boot();
         app.poll_slots();
+        app.poll_restore_task_state();
         // 在途请求结果消费（流式增量 / 结果落定 / 审批待决议）。空闲期内部早退
         // 无开销；busy 期它是唯一的流式与落定入口——等待期不再有独立内层循环。
         // 事件管道投影消费（X1-26c）：增量上屏与终态落定都经此，空闲期早退。
