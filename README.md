@@ -8,7 +8,7 @@
 
 > Official terminal user interface for the Airymax AI Agent Runtime Platform ([openairymax](https://atomgit.com/openairymax)).
 > One of the leaf repositories aggregated by the [sdk](https://atomgit.com/openairymax/sdk) management repo.
-> Standalone Rust binary — talks to the Airymax Gateway over HTTP through the shared `agentrt-rs` protocol client.
+> Standalone Rust binary — renders runtime events from the `airy_cli --events ndjson` event pipe; it holds no HTTP/RPC client of its own.
 
 ---
 
@@ -16,22 +16,22 @@
 
 The **Airymax TUI** (`agentrt-tui`) is a Rust-built terminal user interface that gives developers and operators a visual, interactive dashboard for the runtime — covering conversation rendering, interaction and observability, with business logic staying on the runtime side. Built with `ratatui` and `crossterm`, it offers multi-panel navigation, real-time conversation rendering, logs / memory panels, configuration and a first-run setup wizard — all from a single terminal window.
 
-Public capabilities: the conversation flow speaks the gateway's `agent.run_stream` event-frame protocol (rendering streamed tokens / tool calls / thought chains / structured errors); the first-run wizard is data-driven; theming is token-based (semantic color tokens auto-adapting to TrueColor / 256 / 16 color depths); logs / memory panels subscribe to gateway events; large conversation histories use virtual rendering; a built-in Pinyin IME (pure Rust engine, toggled with Ctrl+1) covers environments where no OS input method is available.
+Public capabilities: turns, approvals and observability read the runtime event stream through the event pipe (rendering streamed tokens / tool calls / thought chains / structured errors); the first-run wizard is data-driven; theming is token-based (semantic color tokens auto-adapting to TrueColor / 256 / 16 color depths); logs / memory panels read event queries through the same pipe; large conversation histories use virtual rendering; a built-in Pinyin IME (pure Rust engine, toggled with Ctrl+1) covers environments where no OS input method is available.
 
-Like the CLI, the TUI is a first-class **runtime tenant**: it talks to the Gateway (HTTP / JSON-RPC 2.0, with execution turns over an SSE event stream) through `agentrt-rs`, the shared protocol client, so the wire contract has a single source of truth.
+Like the CLI, the TUI is a first-class **runtime tenant**: it sends input frames and queries over the NDJSON event pipe hosted by `airy_cli`; protocol constants and wire types come from `agentrt-rs`, so the wire contract has a single source of truth.
 
 ## Runtime Communication
 
-The TUI talks to the runtime through the Gateway: regular requests go over HTTP (JSON-RPC 2.0), while execution turns consume `agent.run_stream` SSE event frames (streamed tokens / tool calls / thought chains / structured errors). Transport and frame decoding are delegated to the `agentrt-rs` protocol client (`agentrt_rs::run_stream`); the wire constants are generated from the single C header `airy_run_stream.h`, so no literal protocol strings are written here. `src/client.rs` keeps only the UI-semantic translation layer.
+The TUI spawns `airy_cli --events ndjson` and keeps one long-lived pipe to the runtime (`src/client/event.rs`). Input frames (hello / prompt / paste / cancel / confirm) start and steer turns; observation panels issue queries by id (`send_query` → query frame → `take_query`). Incoming frames decode through frame → envelope → tracker and fold into `App` state. There is no direct HTTP or SSE connection in the TUI.
 
 ```
 agentrt-tui
-   └── src/client.rs — gateway client (UI-semantic translation layer)
-       ├── agentrt-rs → HTTP / SSE protocol client (run_stream event frames)
-       ├── chat    → conversation / task submission (run_stream event stream)
-       ├── memory  → memory panel (gateway event subscription)
-       ├── logs    → logs panel (gateway event subscription)
-       └── plugins → plugin management
+   └── src/client/event.rs — event pipe client (NDJSON frames)
+       ├── airy_cli --events ndjson → runtime event pipe host
+       ├── engine/fold.rs          → pure event projection
+       ├── app/chat.rs             → conversation / turn input
+       ├── app/poll.rs             → board / events / memory queries
+       └── panels/                 → rendering over folded state
 ```
 
 ## Directory Structure
@@ -40,7 +40,7 @@ agentrt-tui
 tui/
 ├── src/
 │   ├── main.rs              # Entry point + terminal init/teardown
-│   ├── client.rs            # Gateway client (UI-semantic translation over agentrt-rs)
+│   ├── client/              # NDJSON event pipe client (event.rs / types.rs)
 │   ├── ui.rs                # Main rendering + unified layout
 │   ├── theme.rs             # Design tokens: semantic color tokens + TrueColor / 256 / 16 depths
 │   ├── gccp.rs              # Task fact / flow confirmation dialogs
@@ -137,7 +137,7 @@ Or install it into your cargo bin path:
 cargo install --path .
 ```
 
-**Requirements:** Rust edition 2021 (stable toolchain). `agentrt-rs` (shared protocol client; wire constants generated from the C header `airy_run_stream.h`). Runtime dependencies: `ratatui` 0.28 + `crossterm` 0.28 (TUI framework), `reqwest` 0.12 (HTTP, rustls), `tokio` 1 + `tokio-stream` + `futures` (async + streaming), `serde` / `serde_json` (serialization), `clap` 4.5 (argument parsing), `thiserror` / `anyhow` (errors), `log` / `env_logger` (logging), `chrono`, `unicode-width`.
+**Requirements:** Rust edition 2021 (stable toolchain). `agentrt-rs` (protocol constants and wire types; wire constants generated from the C header `airy_run_stream.h`). Runtime dependencies: `ratatui` 0.28 + `crossterm` 0.28 (TUI framework), `tokio` 1 (async event pipe), `serde` / `serde_json` (NDJSON frame serialization), `clap` 4.5 (argument parsing), `thiserror` / `anyhow` (errors), `log` / `env_logger` (logging), `chrono`, `unicode-width`, `pulldown-cmark`, `syntect`, `unicodeit`. No HTTP client dependency: transport lives in the event pipe host.
 
 ## Usage
 

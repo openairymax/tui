@@ -8,7 +8,7 @@
 
 > [Airymax](https://atomgit.com/openairymax) AI 智能体运行时平台的官方终端用户界面。
 > [sdk](https://atomgit.com/openairymax/sdk) 管理仓聚合的叶子仓之一。
-> 独立 Rust 二进制 —— 通过共享协议客户端 `agentrt-rs` 与 Airymax Gateway 通信。
+> 独立 Rust 二进制 —— 消费 `airy_cli --events ndjson` 事件管道，自身不持有 HTTP/RPC 客户端。
 
 ---
 
@@ -16,22 +16,22 @@
 
 **Airymax TUI**（`agentrt-tui`）是用 Rust 构建的终端用户界面，为开发者和运维人员提供可视化、交互式的运行时仪表盘 —— 覆盖对话渲染、交互与可观测，业务逻辑保持在运行时侧。它基于 `ratatui` 与 `crossterm` 构建，在单个终端窗口内提供多面板导航、实时对话渲染、日志 / 记忆面板、配置与首次启动向导。
 
-公开能力：对话流对接 gateway 的 `agent.run_stream` 事件帧协议（token 打字机 / 工具调用 / 思考链 / 结构化错误渲染）；首次启动向导数据驱动；主题 token 化（语义色 token，自动适配 TrueColor / 256 / 16 三档色深）；日志 / 记忆面板经 gateway 事件订阅；大历史对话虚拟渲染；内置拼音输入法（纯 Rust 引擎，Ctrl+1 唤起）覆盖无 OS 输入法可用的环境。
+公开能力：回合、审批与可观测面经事件管道读取运行时事件流（token 打字机 / 工具调用 / 思考链 / 结构化错误渲染）；首次启动向导数据驱动；主题 token 化（语义色 token，自动适配 TrueColor / 256 / 16 三档色深）；日志 / 记忆面板经同一管道读取事件查询；大历史对话虚拟渲染；内置拼音输入法（纯 Rust 引擎，Ctrl+1 唤起）覆盖无 OS 输入法可用的环境。
 
-与 CLI 一样，TUI 是一等**运行时租户**：经共享协议客户端 `agentrt-rs` 与 Gateway 通信（HTTP / JSON-RPC 2.0，对话执行轮走 SSE 事件流），协议线格式因此只有单一事实源。
+与 CLI 一样，TUI 是一等**运行时租户**：经 `airy_cli` 托管的 NDJSON 事件管道收发输入帧与查询帧；协议常量与 wire 类型来自 `agentrt-rs`，协议线格式因此只有单一事实源。
 
 ## 运行时通信
 
-TUI 经 Gateway 与运行时通信：常规请求走 HTTP（JSON-RPC 2.0），对话执行轮经 `agent.run_stream` SSE 事件流接收事件帧（token 打字机 / 工具调用 / 思考链 / 结构化错误）。传输与帧解码统一交由 `agentrt-rs` 协议客户端（`agentrt_rs::run_stream`）承担；协议常量由唯一 C 头 `airy_run_stream.h` 生成，此处不书写任何协议字面量。`src/client.rs` 只保留 UI 语义转译层。
+TUI 启动 `airy_cli --events ndjson` 并保持一条长连接事件管道（`src/client/event.rs`）：输入帧（hello / prompt / paste / cancel / confirm）驱动回合；观察面板按 id 发起查询（`send_query` → query 帧 → `take_query`）。入站帧经帧解码 → 信封 → tracker 折叠进 `App` 状态；TUI 内不存在直连 HTTP 或 SSE 的路径。
 
 ```
 agentrt-tui
-   └── src/client.rs — gateway 客户端（UI 语义转译层）
-       ├── agentrt-rs → HTTP / SSE 协议客户端（run_stream 事件帧）
-       ├── chat    → 对话 / 任务提交（run_stream 事件流）
-       ├── memory  → 记忆面板（gateway 事件订阅）
-       ├── logs    → 日志面板（gateway 事件订阅）
-       └── plugins → 插件管理
+   └── src/client/event.rs — 事件管道客户端（NDJSON 帧）
+       ├── airy_cli --events ndjson → 运行时事件管道宿主
+       ├── engine/fold.rs          → 纯事件投影
+       ├── app/chat.rs             → 对话 / 回合输入
+       ├── app/poll.rs             → 看板 / 事件流 / 记忆查询
+       └── panels/                 → 基于折叠状态的渲染
 ```
 
 ## 目录结构
@@ -40,7 +40,7 @@ agentrt-tui
 tui/
 ├── src/
 │   ├── main.rs              # 入口与终端初始化 / 清理
-│   ├── client.rs            # Gateway 客户端（基于 agentrt-rs 的 UI 语义转译）
+│   ├── client/              # NDJSON 事件管道客户端（event.rs / types.rs）
 │   ├── ui.rs                # 主渲染与统一布局
 │   ├── theme.rs             # 设计令牌：语义色 token + TrueColor / 256 / 16 三档色深
 │   ├── gccp.rs              # 任务事实 / 流程确认对话框
@@ -137,7 +137,7 @@ cargo build --release
 cargo install --path .
 ```
 
-**环境要求：** Rust edition 2021（stable 工具链）。`agentrt-rs`（共享协议客户端；协议常量由 C 头 `airy_run_stream.h` 生成）。运行时依赖：`ratatui` 0.28 + `crossterm` 0.28（TUI 框架）、`reqwest` 0.12（HTTP，rustls）、`tokio` 1 + `tokio-stream` + `futures`（异步与流式）、`serde` / `serde_json`（序列化）、`clap` 4.5（参数解析）、`thiserror` / `anyhow`（错误）、`log` / `env_logger`（日志）、`chrono`、`unicode-width`。
+**环境要求：** Rust edition 2021（stable 工具链）。`agentrt-rs`（协议常量与 wire 类型；协议常量由 C 头 `airy_run_stream.h` 生成）。运行时依赖：`ratatui` 0.28 + `crossterm` 0.28（TUI 框架）、`tokio` 1（异步事件管道）、`serde` / `serde_json`（NDJSON 帧序列化）、`clap` 4.5（参数解析）、`thiserror` / `anyhow`（错误）、`log` / `env_logger`（日志）、`chrono`、`unicode-width`、`pulldown-cmark`、`syntect`、`unicodeit`。不直接依赖 HTTP 客户端：传输由事件管道宿主承担。
 
 ## 使用说明
 

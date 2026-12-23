@@ -289,14 +289,25 @@ impl App {
         if self.hall_q.is_some() || !due {
             return;
         }
-        let (id, params) = if want_board {
-            ("hall.board", serde_json::json!({}))
+        let sent = if want_board {
+            self.send_query("hall.board", "hall.board", &serde_json::json!({}))
         } else {
-            ("hall.stream", serde_json::json!({ "limit": 512 }))
+            self.send_query(
+                "hall.stream",
+                "hall.stream",
+                &serde_json::json!({ "limit": 512 }),
+            )
         };
-        match self.send_query(id, id, &params) {
+        match sent {
             Ok(()) => self.hall_q = Some(want_board),
-            Err(e) => self.set_hall_error(id, &e),
+            Err(e) => {
+                let id = if want_board {
+                    "hall.board"
+                } else {
+                    "hall.stream"
+                };
+                self.set_hall_error(id, &e);
+            }
         }
     }
 

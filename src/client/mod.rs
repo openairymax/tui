@@ -10,8 +10,7 @@
 //   - event：事件/投影 API（D-15 子进程），运行轮与审批的唯一入口
 //   - types：wire → Rust 反序列化契约
 //
-// 原 `GatewayClient`（reqwest 直连 health_check / rpc_call）已随读侧清零删除，
-// 避免再出现绕过事件管道的旁路。
+// 原自持 HTTP 直连客户端已随读侧清零删除，避免再出现绕过事件管道的旁路。
 
 pub(crate) mod event;
 mod types;
