@@ -462,22 +462,6 @@ fn cli_command(cli_bin: &str) -> std::process::Command {
     cmd
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_switch_always_passes_legacy_tui() {
-        let cmd = cli_command("airy_cli");
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_os_string()).collect();
-        assert_eq!(
-            args,
-            vec![std::ffi::OsString::from("--legacy-tui")],
-            "F8 切 CLI 必须带 --legacy-tui，否则会重新进入 TUI"
-        );
-    }
-}
-
 /// 终端 IO 失败的统一出口（§5.5 #6）：死亡即静默退出（管道码），其余照常冒泡。
 fn leave_on_dead(err: io::Error) -> Result<engine::exit::Code> {
     match engine::guard::probe(&err) {
@@ -993,5 +977,21 @@ fn sel_finish(app: &mut App) {
             warn!("OSC 52 复制失败：{e}");
             app.toast(format!("复制失败：{e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_switch_always_passes_legacy_tui() {
+        let cmd = cli_command("airy_cli");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_os_string()).collect();
+        assert_eq!(
+            args,
+            vec![std::ffi::OsString::from("--legacy-tui")],
+            "F8 切 CLI 必须带 --legacy-tui，否则会重新进入 TUI"
+        );
     }
 }
