@@ -73,6 +73,14 @@ pub(super) async fn busy_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
             app.active_panel = ActivePanel::Events;
             app.force_hall_refresh();
         }
+        // F8：等待期间同样可切到 CLI（与空闲态同一落地路径；此前 busy 分支
+        // 未处理 F8，在途请求时按 F8 被吞）。exec 前终端由 entry 统一交还。
+        KeyCode::F(8) => {
+            debug!("F8: switching to CLI (airy_cli) while busy");
+            app.switch_to_cli = true;
+            app.persist_tabs();
+            return Ok(Flow::Exit);
+        }
         // Ctrl+1：内置拼音输入法切换（busy 插入对话场景同样可用）
         KeyCode::Char('1') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
             app.ime_toggle();

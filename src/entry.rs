@@ -419,7 +419,9 @@ async fn run_tui(cli: &Cli, boot: &Boot) -> Result<engine::exit::Code> {
 
     // 2026-08-17：F8 切换到 CLI——终端已恢复，用 airy_cli 替换当前进程
     // （exec 语义，同一终端由 CLI 接管；与 CLI 的 /tui 命令构成双向互切，
-    // 无进程嵌套）。exec 失败（CLI 缺失等）时保留错误提示正常退出。
+    // 无进程嵌套）。必须显式传 --legacy-tui：0.1.17 起 airy_cli 无参数且
+    // stdio 为 tty 时默认启动全屏 TUI，exec 后会立刻重新进入 TUI，表现为
+    // F8 无效（无法切到行式 CLI）。exec 失败（CLI 缺失等）时保留错误提示正常退出。
     if app.switch_to_cli {
         // 解析规则与事件源共用一处（engine::event::pipe::cli_bin）：AIRY_HOME/
         // HOME 均缺失时按 PATH 查找，不落 paths::airy_home() 的相对回退。
@@ -428,13 +430,13 @@ async fn run_tui(cli: &Cli, boot: &Boot) -> Result<engine::exit::Code> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(&cli_bin).exec();
+            let err = cli_command(&cli_bin).exec();
             error!("exec airy_cli failed: {}", err);
             eprintln!("\n⚠ 无法切换到 CLI（{}）\n", err);
         }
         #[cfg(windows)]
         {
-            let err = std::process::Command::new(&cli_bin).spawn();
+            let err = cli_command(&cli_bin).spawn();
             match err {
                 Ok(mut child) => {
                     let _ = child.wait();
@@ -449,6 +451,31 @@ async fn run_tui(cli: &Cli, boot: &Boot) -> Result<engine::exit::Code> {
     }
 
     result
+}
+
+/// F8 切换到 CLI 的命令构造：必须显式带 `--legacy-tui`。
+/// airy_cli 自 0.1.17 起在 stdio 为 tty 且无参数时默认启动全屏 TUI，不带
+/// 该参数时 exec 后会立刻重新进入 TUI，用户看到的就是「F8 无法切到 CLI」。
+fn cli_command(cli_bin: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(cli_bin);
+    cmd.arg("--legacy-tui");
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_switch_always_passes_legacy_tui() {
+        let cmd = cli_command("airy_cli");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_os_string()).collect();
+        assert_eq!(
+            args,
+            vec![std::ffi::OsString::from("--legacy-tui")],
+            "F8 切 CLI 必须带 --legacy-tui，否则会重新进入 TUI"
+        );
+    }
 }
 
 /// 终端 IO 失败的统一出口（§5.5 #6）：死亡即静默退出（管道码），其余照常冒泡。
