@@ -3,12 +3,17 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 自托管专页（D-1）：只读展示 llm_d 的端点事实——模型 / 后端 / 显存 /
-// 并发 / 队列 / 失败率 / 最近错误，与 doctor、daemon 日志同源（都来自
-// llm.get_stats 与同一套 provider 计数）。
+// 模型自托管专页（D-1 / 0.1.21 F10）：只读展示三块事实——
+//   1) llm_d 端点事实（模型/后端/显存/并发/队列/失败率/最近错误，与 doctor、
+//      daemon 日志同源，均来自 llm.get_stats 与同一套 provider 计数）；
+//   2) 自托管默认/优化模型名单（share/ops/templates/llama-models*.list）与
+//      已装/激活事实（local/models/installed.env），只读，安装/切换走
+//      airy-local 命令；
+//   3) 依赖健康摘要（原 F10 健康面板并入，独立健康页仍可 /health 打开）。
 //
-// 诚实语义：后端不可达时整页降级（不显示上一轮端点数值），端点为空或
-// 字段缺失都如实说明，不合成 0 值。展示层不读时钟。
+// 诚实语义：后端不可达时端点段降级（不显示上一轮端点数值），端点为空或
+// 字段缺失都如实说明，不合成 0 值；清单缺文件时明确提示缺清单而不是伪造
+// 默认名单。展示层不读时钟、不做 IO（目录由 app 层注入）。
 
 use ratatui::{
     layout::Rect,
@@ -37,6 +42,90 @@ fn hint(text: &str) -> Line<'static> {
         format!("  {text}"),
         Style::default().fg(style::faint()),
     ))
+}
+
+/// 字节量人读化：与清单注释同口径（GB 十进制），小值保留更细单位。
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn section_line(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("  {title}"),
+        Style::default()
+            .fg(style::primary())
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+/// 模型目录段：逐条给出名称、来源/安装态、总大小、分片数、active 标记、
+/// 优化参数与准入内存。清单文件缺失/为空时如实说明，不合成默认名单。
+fn model_lines(app: &App) -> Vec<Line<'static>> {
+    let Some(cat) = app.model_catalog.as_ref() else {
+        return vec![hint("模型目录尚未加载；重新打开本页（F10）可读取。")];
+    };
+    if !cat.lists_found {
+        return vec![
+            hint("未找到默认模型清单（share/ops/templates/llama-models*.list）。"),
+            hint("清单落包后本页自动显示；也可用 airy-local model list 查看。"),
+        ];
+    }
+    if cat.entries.is_empty() {
+        return vec![hint("清单未声明任何模型。")];
+    }
+    let mut out = Vec::with_capacity(cat.entries.len() * 3);
+    for e in &cat.entries {
+        let state = if e.installed { "installed" } else { "available" };
+        let mut spans = vec![
+            Span::styled(
+                format!("  ◆ {}  ", e.name),
+                Style::default()
+                    .fg(style::primary())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("[{}/{}]", e.source, state),
+                Style::default().fg(style::dim()),
+            ),
+            Span::styled(
+                format!(" · {}", human_bytes(e.total_size)),
+                Style::default().fg(style::faint()),
+            ),
+        ];
+        if e.shard_count > 1 {
+            spans.push(Span::styled(
+                format!(" · {} 分片", e.shard_count),
+                Style::default().fg(style::faint()),
+            ));
+        }
+        if e.active {
+            spans.push(Span::styled(
+                "  *active",
+                Style::default()
+                    .fg(style::success())
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        out.push(Line::from(spans));
+        if !e.args.is_empty() {
+            out.push(hint(&format!("args: {}", e.args)));
+        }
+        let detail = if e.mem.is_empty() {
+            format!("工件: {}", e.asset)
+        } else {
+            format!("mem: {} · 工件: {}", e.mem, e.asset)
+        };
+        out.push(hint(&detail));
+    }
+    out
 }
 
 /// 状态行：采集在途 / 后端不可用 / 在线三态；在线给出端点数和更新时长。
@@ -217,39 +306,45 @@ fn summary_lines(s: &Snapshot) -> Vec<Line<'static>> {
     out
 }
 
-/// 正文行：摘要 + 端点清单；降级/空态不出现任何旧端点数值。
+/// 正文行：端点摘要 + 模型目录 + 依赖健康；端点降级/空态不出现任何旧数值。
 fn body_lines(app: &App) -> Vec<Line<'static>> {
-    let Some(s) = app.selfhost.as_ref() else {
-        return pending_lines();
-    };
-    if !s.live {
-        return down_lines(&s.note);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    match app.selfhost.as_ref() {
+        None => out.extend(pending_lines()),
+        Some(s) if !s.live => out.extend(down_lines(&s.note)),
+        Some(s) => {
+            out.extend(summary_lines(s));
+            out.push(Line::raw(""));
+            if !s.ep_reported {
+                out.push(hint(
+                    "llm_d 未上报 endpoints 字段（daemon 版本过旧）——升级后本页自动补齐。",
+                ));
+            } else if s.endpoints.is_empty() {
+                out.push(hint("llm_d 已连接，但未注册任何自托管端点。"));
+            } else {
+                for e in &s.endpoints {
+                    out.extend(endpoint_lines(e));
+                }
+            }
+        }
     }
-    let mut out = summary_lines(s);
     out.push(Line::raw(""));
-    if !s.ep_reported {
-        out.push(hint(
-            "llm_d 未上报 endpoints 字段（daemon 版本过旧）——升级后本页自动补齐。",
-        ));
-        return out;
-    }
-    if s.endpoints.is_empty() {
-        out.push(hint("llm_d 已连接，但未注册任何自托管端点。"));
-        return out;
-    }
-    for e in &s.endpoints {
-        out.extend(endpoint_lines(e));
-    }
+    out.push(section_line("模型目录（自托管默认/优化名单）"));
+    out.extend(model_lines(app));
+    out.push(Line::raw(""));
+    out.push(section_line("依赖健康（原 F10 健康面板）"));
+    out.push(crate::panels::health::state_line(app));
+    out.extend(crate::panels::health::body_lines(app));
     out
 }
 
-/// Render the self-hosted dashboard (read-only; /selfhost or Alt+S).
+/// Render the model self-hosting dashboard (read-only; F10 / /selfhost / Alt+S).
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(style::border()))
         .title(Span::styled(
-            " 自托管 ",
+            " 模型自托管 ",
             Style::default()
                 .fg(style::primary())
                 .add_modifier(Modifier::BOLD),
@@ -332,6 +427,14 @@ mod tests {
     fn mem_and_rate_formatting() {
         assert_eq!(mem(2048), "2.0 GiB");
         assert_eq!(mem(512), "512 MiB");
+    }
+
+    /// 模型目录字节量：Qwen4-35B UD-Q4_K_M 两分片按十进制显示 35.18 GB。
+    #[test]
+    fn human_bytes_matches_catalog_unit() {
+        assert_eq!(human_bytes(23664328800 + 11520258240), "35.18 GB");
+        assert_eq!(human_bytes(639446688), "639.4 MB");
+        assert_eq!(human_bytes(512), "512 B");
     }
 
     /// 降级空态保留原因并声明不回显缓存值。

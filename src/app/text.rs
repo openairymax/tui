@@ -51,12 +51,13 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  F8          - 切换到 CLI（airy_cli --legacy-tui 行式前端；CLI 中 /tui 切回）"
             .to_string(),
         "  F9          - 后端日志（daemon 尾部 + 等待事件高亮）".to_string(),
-        "  F10         - 健康面板（/health 等价：依赖探测 + 资源 + 降级状态）".to_string(),
+        "  F10         - 模型自托管（/selfhost 等价：默认/已装模型目录 + 端点事实 + 健康）"
+            .to_string(),
         "  F11         - 演化面板（/evolution 等价：金丝雀自演进指标，W8）".to_string(),
         "  F12         - 工具轨迹（/trace 等价：本回合工具调用参数与结果明细）".to_string(),
         "  Alt+E       - 查看思考链（独立视图；思考链默认不上屏、不落长期记忆）".to_string(),
         "  Alt+F       - 焦点视图（全屏只读查看最近一条回复，Esc 返回）".to_string(),
-        "  Alt+S       - 自托管专页（/selfhost 等价：模型/后端/显存/并发/队列/失败率）"
+        "  Alt+S       - 模型自托管专页（与 F10 等价：默认模型目录 + 端点事实 + 健康）"
             .to_string(),
         "  Alt+O       - 展开/折叠长系统消息与工具卡（点击单张卡只翻该卡）".to_string(),
         "  Alt+L       - 打开正文可见区第一个链接（点击链接的键盘等价物）".to_string(),
@@ -102,7 +103,7 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  /daemons    - 14 个 daemon 在线状态（gateway 自身见顶部连接灯）".to_string(),
         "  /health     - 依赖健康面板：端到端可达性 / 最后成功时长 / 错误聚合".to_string(),
         "  /evolution  - 演化指标面板：think_d 演化回路的六项指标（经 gateway 只读）".to_string(),
-        "  /selfhost   - 自托管专页：llm_d 端点事实（与 doctor / 日志同源）".to_string(),
+        "  /selfhost   - 模型自托管专页：默认模型目录 + llm_d 端点事实 + 依赖健康".to_string(),
         "  /trace      - 工具轨迹：最近一轮工具调用的参数与结果明细".to_string(),
         "  /dlogs      - 后端日志：daemon 日志尾部（排队 / 等座事件高亮）".to_string(),
         "  /diag export - 导出脱敏诊断快照（时间线校准 + 依赖健康 + 错误摘要）".to_string(),

@@ -599,8 +599,14 @@ async fn run_app<B: Backend + SyncCaps + WriteLevel>(
             app.poll_ops();
         }
         // 健康探测：节拍到期发起一轮，结果按就绪消费（不阻塞主循环）。
+        // 健康/自托管页在前台时用全量探测（自托管页已并入依赖健康摘要，
+        // 只探 llm 会让 14 项依赖停留在旧值）。
         if beats.has(Beat::Health) {
-            app.start_health(false);
+            let full = matches!(
+                app.active_panel,
+                ActivePanel::Health | ActivePanel::SelfHost
+            );
+            app.start_health(full);
         }
         app.poll_health(now_ms);
         // 演化指标拉取结果消费（/evolution 打开期间续拉，空闲期早退无开销）。

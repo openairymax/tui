@@ -7,6 +7,7 @@
 // 显存（nvidia-smi）附在同一快照上。失败原因原样保留——面板据此显示降级，
 // 不回显上一轮端点数值。时刻由主循环注入，本层不自行读时钟。
 
+use crate::engine::models::{build_catalog, Catalog};
 use crate::engine::sched::Lane;
 use crate::engine::selfhost::{snapshot, unavailable};
 
@@ -14,6 +15,8 @@ use super::*;
 
 /// 自托管面板翻页步长（行）。
 const SH_PAGE: usize = 10;
+/// 模型目录重读间隔（单调 ms）：文件很小，2s 足够跟手且不逐帧读盘。
+const CATALOG_REFRESH_MS: u64 = 2_000;
 
 /// 翻页步长须为正：零步长会让翻页键变成空操作，负值在 usize 下无处可去。
 const _: () = assert!(SH_PAGE >= 5);
@@ -33,6 +36,11 @@ impl App {
 
     /// 摘取快照；面板仍打开时续拉下一轮（在飞/排队随时间变化）。
     pub fn poll_selfhost(&mut self, now_ms: u64) {
+        if self.active_panel == ActivePanel::SelfHost
+            && now_ms.saturating_sub(self.catalog_at_ms) >= CATALOG_REFRESH_MS
+        {
+            self.reload_model_catalog(now_ms);
+        }
         if !self.sh_q {
             return;
         }
@@ -56,11 +64,21 @@ impl App {
         }
     }
 
-    /// 打开自托管面板（/selfhost 或 Alt+S）：切面板、归零滚动、立即拉取。
+    /// 打开模型自托管面板（F10 / /selfhost / Alt+S）：切面板、归零滚动、
+    /// 立即拉取端点快照并重读模型目录；同时发起一次全量健康探测（原 F10
+    /// 健康面板已并入本页）。
     pub fn open_selfhost(&mut self) {
         self.active_panel = ActivePanel::SelfHost;
         self.selfhost_scroll = 0;
+        self.reload_model_catalog(self.clock_ms);
         self.start_selfhost();
+        self.start_health(true);
+    }
+
+    /// 重读模型清单与安装注册表（文件读取在 app 层，投影在 engine::models）。
+    fn reload_model_catalog(&mut self, now_ms: u64) {
+        self.model_catalog = Some(load_catalog());
+        self.catalog_at_ms = now_ms;
     }
 
     pub fn sh_scroll_up(&mut self) {
@@ -78,6 +96,32 @@ impl App {
     pub fn sh_page_down(&mut self) {
         self.selfhost_scroll = self.selfhost_scroll.saturating_add(SH_PAGE);
     }
+}
+
+/// 清单路径：环境变量（与 airy-local 同名）优先，否则落安装包 share/ops。
+fn model_list_path(env_key: &str, leaf: &str) -> std::path::PathBuf {
+    if let Ok(v) = std::env::var(env_key) {
+        if !v.is_empty() {
+            return std::path::PathBuf::from(v);
+        }
+    }
+    crate::paths::airy_home_path(&["share", "ops", "templates", leaf])
+}
+
+fn read_opt(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// 读取用户层/出厂层清单与安装注册表并投影为目录。
+fn load_catalog() -> Catalog {
+    let user_path = model_list_path("AIRY_LOCAL_MODEL_PIN", "llama-models.list");
+    let curated_path =
+        model_list_path("AIRY_LOCAL_MODEL_CURATED", "llama-models-curated.list");
+    let reg_path = crate::paths::airy_home_path(&["local", "models", "installed.env"]);
+    let user = read_opt(&user_path);
+    let curated = read_opt(&curated_path);
+    let registry = read_opt(&reg_path);
+    build_catalog(user.as_deref(), curated.as_deref(), registry.as_deref())
 }
 
 /// 本机显存（已用 MiB，总量 MiB）。无 GPU / 无 nvidia-smi 时返回 None，

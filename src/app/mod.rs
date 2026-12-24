@@ -248,6 +248,11 @@ pub struct App {
     pub selfhost_scroll: usize,
     /// 自托管快照最近一次落地时刻（主循环注入的单调 ms）。
     pub selfhost_at_ms: u64,
+    /// 模型目录投影（0.1.21 F10 自托管页）：默认/优化名单 + 已装/激活事实；
+    /// None = 尚未读取。只读展示，安装/切换仍由 airy-local 命令完成。
+    pub model_catalog: Option<crate::engine::models::Catalog>,
+    /// 模型目录最近一次读取时刻（单调 ms，2s 节流刷新）。
+    catalog_at_ms: u64,
     /// 最近一轮工具调用轨迹（0.1.20 批次五）：回合落定时由 apply_chat_result
     /// 存量，/trace 面板按需展示全量明细；对话区克制策略不变。
     pub last_tool_trace: Vec<ToolTrace>,

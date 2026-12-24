@@ -95,6 +95,8 @@ impl App {
             sh_q: false,
             selfhost_scroll: 0,
             selfhost_at_ms: 0,
+            model_catalog: None,
+            catalog_at_ms: 0,
             last_tool_trace: Vec::new(),
             trace_scroll: 0,
             backend_logs: Vec::new(),

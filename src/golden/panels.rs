@@ -156,7 +156,7 @@ fn golden_trace_panel_renders_tool_detail() {
     assert_has(&s, "成功");
     assert_has(&s, "文件内容样例");
     // 缺口⑤：观测面板页脚互达提示
-    assert_has(&s, "F10 健康 · F11 演化 · F12 轨迹");
+    assert_has(&s, "F10 自托管 · F11 演化 · F12 轨迹");
 }
 
 #[test]

@@ -81,6 +81,10 @@ pub(super) async fn busy_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
             app.persist_tabs();
             return Ok(Flow::Exit);
         }
+        // F10：模型自托管页（含健康摘要），等待期间也可查看模型目录与端点事实。
+        KeyCode::F(10) => {
+            app.open_selfhost();
+        }
         // Ctrl+1：内置拼音输入法切换（busy 插入对话场景同样可用）
         KeyCode::Char('1') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
             app.ime_toggle();

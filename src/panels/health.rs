@@ -129,8 +129,20 @@ fn empty_lines() -> Vec<Line<'static>> {
     ]
 }
 
+/// 顶部状态行：自托管页并入健康摘要时复用同一投影（不另写一份口径）。
+pub(crate) fn state_line(app: &App) -> Line<'static> {
+    let deps = app.health.deps();
+    let down = deps.iter().filter(|d| !d.up).count();
+    stat_line(
+        deps.len(),
+        down,
+        app.err_agg.total(),
+        app.health.degraded(),
+    )
+}
+
 /// 正文行：依赖清单 → 错误聚合 → 时间线/抖动标注。
-fn body_lines(app: &App) -> Vec<Line<'static>> {
+pub(crate) fn body_lines(app: &App) -> Vec<Line<'static>> {
     let deps = app.health.deps();
     if deps.is_empty() {
         return empty_lines();
@@ -197,17 +209,11 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         ));
 
     let inner_h = (area.height.saturating_sub(2) as usize).max(1);
-    let down = app.health.deps().iter().filter(|d| !d.up).count();
     let body = body_lines(app);
 
     // 顶部状态行与底部提示行固定，仅正文窗口滚动（offset = 正文首行下标）。
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_h);
-    lines.push(stat_line(
-        app.health.deps().len(),
-        down,
-        app.err_agg.total(),
-        app.health.degraded(),
-    ));
+    lines.push(state_line(app));
     if inner_h >= 3 {
         let body_rows = inner_h - 2;
         let offset = app.health_scroll.min(body.len().saturating_sub(body_rows));

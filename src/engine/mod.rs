@@ -52,6 +52,7 @@ pub(crate) mod leader;
 pub(crate) mod link;
 pub(crate) mod logfile;
 pub(crate) mod memory;
+pub(crate) mod models;
 pub(crate) mod notify;
 pub(crate) mod overlay;
 pub(crate) mod probe;

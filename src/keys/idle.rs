@@ -157,11 +157,13 @@ pub(super) async fn idle_key(app: &mut App, key: KeyEvent) -> Result<Flow> {
         KeyCode::F(9) => {
             app.open_dlogs();
         }
-        // F10/F11/F12：健康 / 演化 / 轨迹面板（缺口⑤：这三个面板此前只有
-        // 斜杠命令入口，键位不可发现；与 F1–F9 同列 Help 键位表与页脚提示）。
+        // F10/F11/F12：模型自托管（含健康摘要）/ 演化 / 轨迹面板（缺口⑤：
+        // 此前只有斜杠命令入口，键位不可发现；与 F1–F9 同列 Help 键位表与
+        // 页脚提示）。F10 原为健康面板，健康已并入自托管页，独立健康页仍可
+        // 通过 /health 打开。
         KeyCode::F(10) => {
-            debug!("Panel: open Health");
-            app.open_health();
+            debug!("Panel: open SelfHost (models + health)");
+            app.open_selfhost();
         }
         KeyCode::F(11) => {
             debug!("Panel: open Evolution");
