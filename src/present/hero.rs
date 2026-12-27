@@ -125,7 +125,7 @@ pub(super) fn render_hero(f: &mut Frame, area: Rect, app: &App) {
     if let Some(dep) = app.health.worst() {
         spans.push(seg());
         spans.push(Span::styled(
-            format!("▲ {}", dep_cn(dep)),
+            format!("▲ degraded: {}", dep_cn(dep)),
             Style::default().fg(style::warning()),
         ));
     }
@@ -145,7 +145,7 @@ pub(super) fn render_hero(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn seg() -> Span<'static> {
-    Span::styled("  │  ", Style::default().fg(style::separator()))
+    Span::styled("  │   ", Style::default().fg(style::separator()))
 }
 
 fn phase_badge(phase: FlowPhase) -> (String, ratatui::style::Color) {

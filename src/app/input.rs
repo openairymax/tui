@@ -453,8 +453,8 @@ impl App {
     pub fn tab_complete(&mut self) {
         // 候选：/ 命令 + 本地技能名
         let mut cands: Vec<String> = vec![
-            "/task".into(),
             "/model".into(),
+            "/task".into(),
             "/set-key".into(),
             "/hiairy".into(),
             "/help".into(),
