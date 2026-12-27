@@ -7,6 +7,7 @@
 // 行为不变；任务状态机与提交入口仍留在 task.rs）。
 
 use super::context::HistoryPolicy;
+use super::lane::TurnArgs;
 use super::*;
 
 impl App {
@@ -34,6 +35,28 @@ impl App {
             },
             Some(messages),
             None,
+        );
+        Ok(())
+    }
+
+    /// 显式任务回合：/task 入口下发 mode=task，服务端据此强制进入任务集
+    /// 门禁（GCCP/GRAD），不依赖正文模式标记或启发式规则误判。
+    pub(super) fn task_round(&mut self, input: &str) -> Result<()> {
+        self.fallback = self.health.is_down("llm");
+        let prompt = self.build_context_prompt(input);
+        let history = self.build_history_messages(&prompt, input, HistoryPolicy::Full);
+        let messages =
+            history.unwrap_or_else(|| serde_json::json!([{ "role": "user", "content": prompt }]));
+        self.start_turn(
+            PendingKind::StreamRound {
+                input: input.to_string(),
+            },
+            input,
+            TurnArgs {
+                messages: Some(messages),
+                mode: Some("task"),
+                ..TurnArgs::default()
+            },
         );
         Ok(())
     }

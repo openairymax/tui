@@ -12,6 +12,7 @@ mod flow;
 mod ime;
 mod sess;
 mod session;
+mod task_cmd;
 mod viewport;
 
 use super::*;

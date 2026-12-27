@@ -285,7 +285,8 @@ impl App {
     ///   - GccpRound1/2/3：任务事实确认（GCCP）各轮用户回答
     ///   - GradConfirm：任务流程图（GRAD）确认
     pub fn submit_input(&mut self, input: &str) -> Result<()> {
-        let input = input.trim().to_string();
+        let raw_input = input.trim().to_string();
+        let mut input = raw_input.clone();
 
         if input.is_empty() {
             return Ok(());
@@ -464,11 +465,27 @@ impl App {
             return Ok(());
         }
 
+        // /task：显式进入任务集（D-13 下服务端不再靠正文标记判型，客户端必须
+        // 有明确的模式声明入口；声明经 event opts.mode=task 透传到服务端）。
+        let mut force_task = false;
+        if let Some(parsed) = parse_task_cmd(&input) {
+            match parsed {
+                Err(usage) => {
+                    self.add_message(MessageRole::System, usage.to_string());
+                    return Ok(());
+                }
+                Ok(goal) => {
+                    input = goal;
+                    force_task = true;
+                }
+            }
+        }
+
         // C-14-07：暂停/失败为阻断态，先由用户三选裁决（不发给 LLM）。
         // 未命中三选的其他输入视为新指令：显式复位为执行中，不静默保留
-        // 阻断态。
+        // 阻断态。显式 /task 视为新任务，不复用旧任务的续跑/失败选择。
         if self.task_state.is_blocked() {
-            if self.handle_blocked_choice(&input) {
+            if !force_task && self.handle_blocked_choice(&input) {
                 return Ok(());
             }
             self.set_task_state(TaskState::Executing);
@@ -477,7 +494,8 @@ impl App {
 
         // 任务集准备阶段（GCCP/GRAD）允许用户显式退出：否则五问/确认会
         // 吞掉后续所有输入，普通对话无法继续。取消指令不进入问题流程。
-        if gccp::is_cancel_setup(&input)
+        if !force_task
+            && gccp::is_cancel_setup(&input)
             && matches!(
                 self.flow_phase,
                 FlowPhase::GccpRound(_) | FlowPhase::GccpClarify | FlowPhase::GradConfirm
@@ -491,13 +509,20 @@ impl App {
         // 旧回合的回复被静默丢弃，且新消息夹在旧回复之前造成串轮。此处统一
         // 走插入队列（busy 期间按键路径同源），空闲后由主循环逐条提交。
         if self.pending.is_some() {
-            self.queue_insert_chat(&input);
+            self.queue_insert_chat(&raw_input);
             log::info!("submit_input: 在途回合未落定，输入转入插入队列");
             return Ok(());
         }
 
+        if force_task {
+            self.resume_token = None;
+            self.gccp_pending = None;
+            self.task_mode = false;
+            self.set_flow_phase(FlowPhase::Chat);
+        }
+
         // 记录输入历史（Alt+↑/↓ 浏览；去重，最新在后）
-        self.push_history(&input);
+        self.push_history(&raw_input);
 
         // 回合计时开始（结果消费时结算，回合分隔线展示 Worked for Ns）
         self.turn_started = Instant::now();
@@ -510,8 +535,13 @@ impl App {
         // 多会话：首条用户消息派生会话标题（tab 栏展示）
         self.seed_tab_title(&input);
 
-        if input.eq_ignore_ascii_case("exit") {
+        if !force_task && input.eq_ignore_ascii_case("exit") {
             self.add_message(MessageRole::System, "Type Ctrl+C to quit.".to_string());
+            return Ok(());
+        }
+
+        if force_task {
+            self.task_round(&input)?;
             return Ok(());
         }
 
@@ -642,6 +672,31 @@ impl App {
         log::info!("apply_chat_result: needs_criteria 门禁，退回对话补充判据");
         self.set_flow_phase(FlowPhase::Chat);
         self.add_message(MessageRole::System, text);
+    }
+}
+
+pub(super) const TASK_USAGE: &str =
+    "用法：/task <任务目标>（显式进入任务集，先完成 GCCP/GRAD 确认）";
+
+/// 解析显式任务命令：None = 非 /task；Err = 用法提示；Ok = 目标文本。
+pub(super) fn parse_task_cmd(input: &str) -> Option<Result<String, &'static str>> {
+    let prefix = input.get(..5)?;
+
+    if !prefix.eq_ignore_ascii_case("/task") {
+        return None;
+    }
+    let rest = &input[5..];
+    if rest.is_empty() {
+        return Some(Err(TASK_USAGE));
+    }
+    if !rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+        return None;
+    }
+    let goal = rest.trim();
+    if goal.is_empty() {
+        Some(Err(TASK_USAGE))
+    } else {
+        Some(Ok(goal.to_string()))
     }
 }
 

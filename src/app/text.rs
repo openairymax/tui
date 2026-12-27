@@ -85,6 +85,8 @@ pub(super) fn build_help_text() -> Vec<String> {
         "  /close      - 关闭当前会话（主会话则清空）".to_string(),
         "  /rename     - 重命名当前会话：/rename <标题>".to_string(),
         "  /hiairy     - 重新打开首次启动向导".to_string(),
+        "  /task       - 显式任务集：/task <任务目标>（先 GCCP/GRAD 确认再执行）"
+            .to_string(),
         "  /model      - 查看当前模型；/model <模型名> 切换并持久化".to_string(),
         "  /set-key    - 写入模型 API Key：/set-key <KEY> <VALUE>（写回 secrets.env，chmod 600）"
             .to_string(),
@@ -118,7 +120,7 @@ pub(super) fn build_help_text() -> Vec<String> {
             .to_string(),
         String::new(),
         "任务流:".to_string(),
-        "  是否进入任务集由 LLM 判断，状态栏显示当前阶段徽章。".to_string(),
+        "  是否进入任务集由服务端裁决；也可用 /task <目标> 显式进入。".to_string(),
         "  GCCP（任务事实确认）：大任务集启动时共 5 问，逐一询问，".to_string(),
         "    每问之间 LLM 基于已答事实思考后再提下一问。".to_string(),
         "  GRAD（任务流程图确认）：五问齐备后生成流程图与结构化依赖图（DAG），".to_string(),
