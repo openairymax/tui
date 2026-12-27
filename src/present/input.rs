@@ -170,7 +170,7 @@ fn render_input_line(f: &mut Frame, area: Rect, app: &App) {
     let (hint, hint_color) = if app.flow_phase == FlowPhase::Chat && app.input.is_empty() {
         match panel_read_hint(app.active_panel) {
             Some(h) => (h.to_string(), style::dim()),
-            None => ("发送消息，Enter 发送".to_string(), style::faint()),
+            None => ("输入消息，/ 查看命令".to_string(), style::faint()),
         }
     } else {
         (app.flow_phase.input_hint(), style::dim())

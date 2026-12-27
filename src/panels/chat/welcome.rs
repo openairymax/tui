@@ -1,7 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright (c) AirymaxRT contributors. All rights distributed under the terms of this license.
+// SPDX-FileCopyrightText: 2025-2026 SPHARX Ltd.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
-//! 空态欢迎墙：2.0 分层品牌卡（品牌行 / 主题细线 / 能力矩阵 / 硬件摘要 / 引导行）。
+// Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
+
+//! 空态欢迎区：品牌、能力一句话与输入引导；运行态数据由顶部状态条独占。
 
 use ratatui::{
     style::{Modifier, Style},
@@ -10,32 +12,10 @@ use ratatui::{
 
 use crate::app::App;
 use crate::engine::grid;
-use crate::panels::config::host_info;
 use crate::style;
 
-/// 空态欢迎（无消息时，2.0 分层品牌卡重设计）。
-///
-/// 视觉结构（自上而下，垂直居中）：
-///   1. 品牌行：◈ AirymaxRT（主色粗体）+ tagline（灰；版本只在顶部状态条展示）；
-///   2. 主题细线（主色弱化，半宽居中）——与顶部状态条呼应；
-///   3. 核心链路能力矩阵（胶囊 chips，次级表面底 + 语义色文字）；
-///   4. 硬件摘要行（复用配置面板宿主机探测，静态展示独占欢迎墙）；
-///   5. 引导行 + 项目上下文行。
-///
-/// 运行数据（连接灯/模型/token/成本/阶段）由顶部系统状态条独占，
-/// 两区域职责分离、无重叠。极窄屏（<44 列）降级为单行精简品牌。
+/// 空态欢迎（无消息时）：极简居中层次，避免彩色胶囊与多段信息堆叠。
 pub(super) fn append(out: &mut Vec<Line<'static>>, width: usize, height: usize, app: &App) {
-    let proj = if app.project_context.is_empty() {
-        "未加载项目上下文（F2 配置 / /project 加载）".to_string()
-    } else {
-        app.project_context
-            .lines()
-            .next()
-            .unwrap_or("已加载项目上下文")
-            .to_string()
-    };
-
-    // 极窄屏（<44 列）：仅一行精简品牌
     if width < 44 {
         out.push(Line::from(vec![
             Span::styled(
@@ -45,7 +25,7 @@ pub(super) fn append(out: &mut Vec<Line<'static>>, width: usize, height: usize, 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  极境智能体运行平台 · 输入消息开始对话",
+                "  输入消息开始，或键入 / 查看命令",
                 Style::default().fg(style::dim()),
             ),
         ]));
@@ -55,8 +35,6 @@ pub(super) fn append(out: &mut Vec<Line<'static>>, width: usize, height: usize, 
     let content_max = width.saturating_sub(4).max(16);
     let mut hero: Vec<Line<'static>> = Vec::new();
 
-    // 1. 品牌行：徽标 + tagline（中区欢迎墙不显示版本号——版本以顶部状态条为准，
-    //    中区版本与包/网关版本错位会误导（社区反馈 2026-09-07））
     let brand = Line::from(vec![
         Span::styled(
             "◈ AirymaxRT",
@@ -66,96 +44,56 @@ pub(super) fn append(out: &mut Vec<Line<'static>>, width: usize, height: usize, 
         ),
         Span::styled("  极境智能体运行平台", Style::default().fg(style::dim())),
     ]);
-    let pad = content_max
-        .saturating_sub(2)
-        .saturating_sub(grid::line_w(&brand.spans))
-        / 2;
-    let mut centered: Vec<Span> = vec![Span::raw(" ".repeat(pad))];
-    centered.extend(brand.spans.clone());
-    hero.push(Line::from(centered));
+    hero.push(center_line(&brand.spans, content_max));
 
-    // 2. 主题细线（主色弱化，半宽居中）——"我思故我在"式收敛分隔
-    let line_w = (content_max / 3).clamp(6, 24);
-    let mut tag = String::new();
-    for i in 0..line_w {
-        if i == line_w / 2 {
-            tag.push('◆');
-        } else {
-            tag.push('─');
-        }
-    }
-    let tag_pad = content_max.saturating_sub(grid::width(&tag)) / 2;
-    hero.push(Line::from(vec![
-        Span::raw(" ".repeat(tag_pad)),
-        Span::styled(tag, Style::default().fg(style::separator())),
-    ]));
     hero.push(Line::raw(""));
-
-    // 3. 核心链路能力矩阵（胶囊 chips，语义色）
-    let chain = [
-        ("llm", style::accent()),
-        ("think", style::warning()),
-        ("agent", style::success()),
-        ("tool", style::magenta()),
-        ("board", style::primary()),
-    ];
-    let mut caps_line = Line::from(vec![Span::styled(
-        "核心链路  ",
-        Style::default().fg(style::faint()),
-    )]);
-    for (i, (name, c)) in chain.iter().enumerate() {
+    let mut caps: Vec<Span> = Vec::new();
+    for (i, name) in ["对话", "任务", "工具", "记忆"].iter().enumerate() {
         if i > 0 {
-            caps_line
-                .spans
-                .push(Span::styled(" ", Style::default().fg(style::faint())));
+            caps.push(Span::styled("  ·  ", Style::default().fg(style::faint())));
         }
-        caps_line.spans.push(Span::styled(
-            format!(" {} ", name),
-            Style::default()
-                .fg(*c)
-                .bg(style::surface_2())
-                .add_modifier(Modifier::BOLD),
+        caps.push(Span::styled(
+            (*name).to_string(),
+            Style::default().fg(style::text()),
         ));
     }
-    let caps_pad = content_max
-        .saturating_sub(2)
-        .saturating_sub(grid::line_w(&caps_line.spans))
-        / 2;
-    let mut padded_caps = caps_line.spans.clone();
-    padded_caps.insert(0, Span::raw(" ".repeat(caps_pad)));
-    hero.push(Line::from(padded_caps));
+    hero.push(center_line(&caps, content_max));
     hero.push(Line::raw(""));
 
-    // 4. 硬件摘要行（复用配置面板宿主机探测，静态展示独占欢迎墙）
-    let hw = host_info().summary_line();
-    let mut hw_line = Line::from(vec![
-        Span::styled("硬件  ", Style::default().fg(style::faint())),
-        Span::styled(hw, Style::default().fg(style::dim())),
-    ]);
-    if grid::line_w(&hw_line.spans) + 2 < content_max {
-        let hw_pad = content_max.saturating_sub(grid::line_w(&hw_line.spans)) / 2;
-        hw_line.spans.insert(0, Span::raw(" ".repeat(hw_pad)));
-        hero.push(hw_line);
-        hero.push(Line::raw(""));
-    }
-
-    // 5. 引导行 + 项目上下文行
-    hero.push(Line::from(vec![Span::styled(
-        "输入消息开始对话 · F1 帮助 · F2 配置 · Ctrl+1 输入法",
+    let hint = Line::from(Span::styled(
+        "输入消息开始，或键入 / 查看命令",
         Style::default().fg(style::faint()),
-    )]));
-    let proj_disp = grid::clip(&proj, content_max.saturating_sub(4));
-    if !proj_disp.is_empty() {
-        hero.push(Line::from(vec![
+    ));
+    hero.push(center_line(&hint.spans, content_max));
+
+    let proj = app
+        .project_context
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(line) = proj {
+        let disp = grid::clip(line, content_max.saturating_sub(8));
+        let row = Line::from(vec![
             Span::styled("项目  ", Style::default().fg(style::faint())),
-            Span::styled(proj_disp, Style::default().fg(style::dim())),
-        ]));
+            Span::styled(disp, Style::default().fg(style::dim())),
+        ]);
+        hero.push(center_line(&row.spans, content_max));
     }
 
-    // 垂直居中：高度不足时顶部对齐
     let lead = height.saturating_sub(hero.len()).saturating_sub(2) / 2;
     for _ in 0..lead {
         out.push(Line::raw(""));
     }
     out.extend(hero);
+}
+
+fn center_line(spans: &[Span<'static>], content_max: usize) -> Line<'static> {
+    let pad = content_max.saturating_sub(grid::line_w(spans)) / 2;
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    if pad > 0 {
+        out.push(Span::raw(" ".repeat(pad)));
+    }
+    out.extend(spans.iter().cloned());
+    Line::from(out)
 }
