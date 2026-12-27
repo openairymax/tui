@@ -123,14 +123,14 @@ pub(super) fn render_hero(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     if let Some(dep) = app.health.worst() {
-        spans.push(sep());
+        spans.push(seg());
         spans.push(Span::styled(
             format!("▲ {}", dep_cn(dep)),
             Style::default().fg(style::warning()),
         ));
     }
     if app.render_degraded {
-        spans.push(sep());
+        spans.push(seg());
         spans.push(Span::styled(
             "⚠ 渲染降级 · 重连中",
             Style::default()
@@ -144,7 +144,7 @@ pub(super) fn render_hero(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn sep() -> Span<'static> {
+fn seg() -> Span<'static> {
     Span::styled("  │  ", Style::default().fg(style::separator()))
 }
 
