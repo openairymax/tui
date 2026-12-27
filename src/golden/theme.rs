@@ -23,7 +23,12 @@ fn color_fingerprint(app: &mut App) -> Vec<String> {
     for y in 0..H {
         for x in 0..W {
             let cell = &buf[(x, y)];
-            out.push(format!("{:?}|{:?}", cell.fg, cell.bg));
+            // 输入光标按会话时间黑白闪烁，主题差分只看其背景，避免动画相位抖动。
+            if cell.symbol() == "\u{258d}" {
+                out.push(format!("cursor|{:?}", cell.bg));
+            } else {
+                out.push(format!("{:?}|{:?}", cell.fg, cell.bg));
+            }
         }
     }
     out
