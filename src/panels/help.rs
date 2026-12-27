@@ -9,7 +9,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
     Frame,
 };
 
@@ -20,6 +20,7 @@ use crate::style;
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(style::border()))
         .title(Span::styled(
             " 帮助 ",
@@ -38,7 +39,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         if t.ends_with(':') || t.ends_with('：') {
             // 分类标题
             lines.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
+                Span::styled("  ▍ ", Style::default().fg(style::primary())),
                 Span::styled(
                     t.to_string(),
                     Style::default()
