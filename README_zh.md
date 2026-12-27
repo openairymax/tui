@@ -41,8 +41,9 @@ tui/
 ├── src/
 │   ├── main.rs              # 入口与终端初始化 / 清理
 │   ├── client/              # NDJSON 事件管道客户端（event.rs / types.rs）
-│   ├── ui.rs                # 主渲染与统一布局
-│   ├── theme.rs             # 设计令牌：语义色 token + TrueColor / 256 / 16 三档色深
+│   ├── present/             # 主渲染与统一布局（状态条 / 输入栏 / 浮层 / 快捷键）
+│   ├── style/               # 设计令牌：语义色 token + TrueColor / 256 / 16 三档色深
+│   ├── engine/              # 布局计划、文本宽度、命中几何与会话视图
 │   ├── gccp.rs              # 任务事实 / 流程确认对话框
 │   ├── markdown.rs          # Markdown 渲染
 │   ├── memory.rs            # 对话记忆
@@ -83,7 +84,7 @@ curl -fsSL "https://api.atomgit.com/api/v5/repos/openairymax/agentrt/contents/sc
 1. `--gateway-url <url>` 命令行标志；
 2. `AGENTRT_GATEWAY_URL` 环境变量；
 3. `$AIRY_HOME/run/gateway.port` —— 默认端口被占用时，启动器会把实际网关端口记录在该文件；
-4. 内置回退值 `http://127.0.0.1:8080`。
+4. 内置回退值 `http://127.0.0.1:2027`。
 
 其他环境变量：`AIRY_HOME`（数据根目录，默认 `~/.airymaxrt`）、`AGENTRT_TUI_LOG`（日志文件路径，默认 `$AIRY_HOME/logs/agentrt-tui.log`）、`AIRY_TUI_THEME`（主题覆盖；`COLORFGBG` 用于自动检测）。
 
@@ -148,14 +149,14 @@ cargo install --path .
 agentrt-tui
 
 # 指定 Gateway 地址和智能体配置
-agentrt-tui --gateway-url http://127.0.0.1:8080 --agent-file agents/main.agent.yaml
+agentrt-tui --gateway-url http://127.0.0.1:2027 --agent-file agents/main.agent.yaml
 
 # 恢复上次会话 / 打开指定项目目录
 agentrt-tui --resume
 agentrt-tui --project ./my-agent-project
 
 # 或使用环境变量
-export AGENTRT_GATEWAY_URL=http://127.0.0.1:8080
+export AGENTRT_GATEWAY_URL=http://127.0.0.1:2027
 agentrt-tui
 ```
 

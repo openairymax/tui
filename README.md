@@ -41,8 +41,9 @@ tui/
 ├── src/
 │   ├── main.rs              # Entry point + terminal init/teardown
 │   ├── client/              # NDJSON event pipe client (event.rs / types.rs)
-│   ├── ui.rs                # Main rendering + unified layout
-│   ├── theme.rs             # Design tokens: semantic color tokens + TrueColor / 256 / 16 depths
+│   ├── present/             # Main rendering + unified layout (status bar / input / overlays / shortcuts)
+│   ├── style/               # Design tokens: semantic color tokens + TrueColor / 256 / 16 depths
+│   ├── engine/              # Layout plan, text width, hit geometry and session view
 │   ├── gccp.rs              # Task fact / flow confirmation dialogs
 │   ├── markdown.rs          # Markdown rendering
 │   ├── memory.rs            # Conversation memory
@@ -83,7 +84,7 @@ The gateway address is resolved in this order:
 1. `--gateway-url <url>` command-line flag;
 2. `AGENTRT_GATEWAY_URL` environment variable;
 3. `$AIRY_HOME/run/gateway.port` — the launcher records the actual gateway port there when the default port is taken;
-4. built-in fallback `http://127.0.0.1:8080`.
+4. built-in fallback `http://127.0.0.1:2027`.
 
 Other environment variables: `AIRY_HOME` (data root, default `~/.airymaxrt`), `AGENTRT_TUI_LOG` (log file path, default `$AIRY_HOME/logs/agentrt-tui.log`), `AIRY_TUI_THEME` (theme override; `COLORFGBG` is used for auto-detection), `AIRY_TUI_MAX_FPS` (redraw rate cap, default `60`, clamped to 1–240; frame rate and per-frame timings are reported to the log).
 
@@ -148,14 +149,14 @@ cargo install --path .
 agentrt-tui
 
 # Specify Gateway URL and agent config
-agentrt-tui --gateway-url http://127.0.0.1:8080 --agent-file agents/main.agent.yaml
+agentrt-tui --gateway-url http://127.0.0.1:2027 --agent-file agents/main.agent.yaml
 
 # Resume a previous session / open a specific project directory
 agentrt-tui --resume
 agentrt-tui --project ./my-agent-project
 
 # Or use an environment variable
-export AGENTRT_GATEWAY_URL=http://127.0.0.1:8080
+export AGENTRT_GATEWAY_URL=http://127.0.0.1:2027
 agentrt-tui
 ```
 
