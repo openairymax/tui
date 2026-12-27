@@ -57,9 +57,10 @@ fn needs_anaphora_history(input: &str) -> bool {
 impl App {
     /// 构造发送给 LLM 的增强 prompt。
     ///
-    /// 结构：轮次边界声明 + 系统判定指令 → 项目上下文（AGENTS.md 等价物）
+    /// 结构：轮次边界声明 → 项目上下文（AGENTS.md 等价物）
     /// → 召回的可复用技能 → 历史记忆参考（降权）→ 用户输入。
-    /// "是否进入任务集"由 LLM 判断：回复以 [MODE:TASK]/[MODE:CHAT]/[MODE:TASK:GCCP] 开头。
+    /// 模式由服务端按 response.mode 裁决（D-13）；客户端 prompt 不再诱导模型
+    /// 输出 [MODE:*] 标记，避免正文协议污染与无效指令占用上下文。
     /// 对话历史已改由 messages 数组承载（build_history_messages），不再挤进
     /// prompt 文本。
     pub(super) fn build_context_prompt(&self, input: &str) -> String {
@@ -72,11 +73,8 @@ impl App {
              【轮次边界】每轮对话相互独立：历史消息与历史记忆仅供理解指代与\n\
              背景；你的回答必须直接针对最后一行\"用户输入\"。若历史主题与\n\
              当前输入不一致，以当前输入为准，禁止延续历史主题作答。\n\
-             请先判断本次请求意图，然后正常回答：\n\
-             - 若属于普通对话（闲聊、问答、寒暄），回复以 [MODE:CHAT] 开头；\n\
-             - 若属于需要多步执行、工具调用或复杂编排的任务集，回复以 [MODE:TASK] 开头；\n\
-             - 若属于大型/高复杂度任务集（需先确认任务事实再执行），回复以 [MODE:TASK:GCCP] 开头；\n\
-             - 完成判定由服务端判据复核承担，请不要在回复中输出完成标记。\n\n",
+             直接正常回答用户问题；模式裁决与完成判定由服务端承担，\n\
+             请不要在回复中输出 [MODE:*] 或完成标记。\n\n",
             now.format("%Y-%m-%d %H:%M:%S %:z")
         );
 
