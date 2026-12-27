@@ -9,6 +9,7 @@ pub mod backend_logs;
 pub mod board;
 pub mod chat;
 pub mod config;
+mod config_host;
 pub mod events;
 pub mod evolution;
 pub mod health;

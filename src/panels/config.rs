@@ -18,7 +18,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph},
     Frame,
 };
 
@@ -27,10 +27,26 @@ use crate::models_cfg;
 use crate::secrets;
 use crate::style;
 
+pub(crate) use super::config_host::host_info;
+
+/// 分节标题：主色竖条 + 加粗标题，替代旧式装饰横线。
+fn section(title: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("  ▍ ", Style::default().fg(style::primary())),
+        Span::styled(
+            title.to_string(),
+            Style::default()
+                .fg(style::primary())
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 /// Render the config panel.
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(style::border()))
         .title(Span::styled(
             " 配置 ",
@@ -79,12 +95,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     lines.extend(api_key_lines());
     // (d) 宿主机实时信息节
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "  ── 宿主机实时信息 ──",
-        Style::default()
-            .fg(style::primary())
-            .add_modifier(Modifier::BOLD),
-    )));
+    lines.push(section("宿主机实时信息"));
     lines.extend(host_env_lines());
 
     f.render_widget(
@@ -103,12 +114,7 @@ fn action_lines(app: &App) -> Vec<Line<'static>> {
     let acts = crate::app::cfg_actions();
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "  ── 可执行动作 ──",
-        Style::default()
-            .fg(style::primary())
-            .add_modifier(Modifier::BOLD),
-    )));
+    lines.push(section("可执行动作"));
     if acts.is_empty() {
         lines.push(Line::from(Span::styled(
             "  当前没有可执行动作（先配置模型）",
@@ -146,12 +152,7 @@ fn action_lines(app: &App) -> Vec<Line<'static>> {
 fn model_table_lines() -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "  ── 模型连接表（model.yaml，最多 3 个） ──",
-        Style::default()
-            .fg(style::primary())
-            .add_modifier(Modifier::BOLD),
-    )));
+    lines.push(section("模型连接表"));
 
     let m = models_cfg::read_model_yaml();
     let pairs = secrets::read_all();
@@ -252,8 +253,9 @@ fn think_section_lines() -> Vec<Line<'static>> {
     };
     lines.push(Line::raw(""));
     lines.push(Line::from(vec![
+        Span::styled("  ▍ ", Style::default().fg(style::primary())),
         Span::styled(
-            "  ── 双思考系统（think） ──",
+            "双思考系统",
             Style::default()
                 .fg(style::primary())
                 .add_modifier(Modifier::BOLD),
@@ -296,12 +298,7 @@ fn think_section_lines() -> Vec<Line<'static>> {
 fn api_key_lines() -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "  ── 模型 API Key（secrets.env） ──",
-        Style::default()
-            .fg(style::primary())
-            .add_modifier(Modifier::BOLD),
-    )));
+    lines.push(section("模型 API Key"));
 
     let path = secrets::secrets_path();
     let pairs = secrets::read_all();
@@ -416,12 +413,7 @@ fn host_env_lines() -> Vec<Line<'static>> {
 
     vec![
         Line::raw(""),
-        Line::from(Span::styled(
-            "  ── 宿主机信息 ──",
-            Style::default()
-                .fg(style::primary())
-                .add_modifier(Modifier::BOLD),
-        )),
+        section("宿主机信息"),
         Line::from(vec![
             Span::styled("  架构      ", Style::default().fg(style::faint())),
             Span::styled(h.arch.clone(), Style::default().fg(style::text())),
@@ -462,201 +454,4 @@ fn host_env_lines() -> Vec<Line<'static>> {
     ]
 }
 
-/// 宿主机信息快照（采集一次后缓存）。
-#[derive(Debug)]
-pub(crate) struct HostInfo {
-    /// 架构（uname -m，失败回退编译期常量）
-    pub(crate) arch: String,
-    /// 操作系统（/etc/os-release PRETTY_NAME 优先，其次 uname -sr）
-    pub(crate) os: String,
-    /// 内存总量（GiB，1 位小数）
-    pub(crate) mem_total: String,
-    /// 内存可用（GiB，1 位小数）
-    pub(crate) mem_avail: String,
-    /// CPU 型号（/proc/cpuinfo model name）
-    pub(crate) cpu_model: String,
-    /// CPU 逻辑核数
-    pub(crate) cpu_cores: usize,
-    /// GPU / 加速器描述
-    pub(crate) gpu: String,
-}
 
-impl HostInfo {
-    /// 欢迎墙硬件摘要（单行，窄屏可容纳）：`架构 · N 逻辑核 · 内存总量`
-    pub(crate) fn summary_line(&self) -> String {
-        format!(
-            "{} · {} 逻辑核 · {}",
-            self.arch, self.cpu_cores, self.mem_total
-        )
-    }
-}
-
-pub(crate) fn host_info() -> &'static HostInfo {
-    static INFO: std::sync::OnceLock<HostInfo> = std::sync::OnceLock::new();
-    INFO.get_or_init(probe_host)
-}
-
-fn probe_host() -> HostInfo {
-    let arch =
-        cmd_first_line("uname", &["-m"]).unwrap_or_else(|| std::env::consts::ARCH.to_string());
-    let os = os_release_pretty()
-        .or_else(|| cmd_first_line("uname", &["-sr"]))
-        .unwrap_or_else(|| std::env::consts::OS.to_string());
-    let (mem_total, mem_avail) = meminfo_gb();
-    let (cpu_model, cpu_cores) = cpuinfo();
-    let gpu = probe_gpu();
-    HostInfo {
-        arch,
-        os,
-        mem_total,
-        mem_avail,
-        cpu_model,
-        cpu_cores,
-        gpu,
-    }
-}
-
-/// 运行命令并取首行输出；进程拉起失败 / 非零退出 / 空输出返回 None。
-fn cmd_first_line(bin: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(bin).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line)
-    }
-}
-
-/// 操作系统发行版名称：/etc/os-release PRETTY_NAME。
-fn os_release_pretty() -> Option<String> {
-    let content = std::fs::read_to_string("/etc/os-release").ok()?;
-    for l in content.lines() {
-        if let Some(v) = l.strip_prefix("PRETTY_NAME=") {
-            let v = v.trim().trim_matches('"');
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// 内存总量 / 可用（GiB 字符串）：/proc/meminfo MemTotal / MemAvailable。
-fn meminfo_gb() -> (String, String) {
-    let mut total = 0.0f64;
-    let mut avail = 0.0f64;
-    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
-        for l in s.lines() {
-            if total == 0.0 {
-                if let Some(rest) = l.strip_prefix("MemTotal:") {
-                    total = parse_kb(rest);
-                }
-            }
-            if avail == 0.0 {
-                if let Some(rest) = l.strip_prefix("MemAvailable:") {
-                    avail = parse_kb(rest);
-                }
-            }
-            if total > 0.0 && avail > 0.0 {
-                break;
-            }
-        }
-    }
-    (fmt_gb(total), fmt_gb(avail))
-}
-
-/// 解析 /proc/meminfo 行值（"MemTotal:   16384 kB" → 16384.0）。
-fn parse_kb(rest: &str) -> f64 {
-    rest.split_whitespace()
-        .next()
-        .and_then(|n| n.parse::<f64>().ok())
-        .unwrap_or(0.0)
-}
-
-fn fmt_gb(kb: f64) -> String {
-    if kb > 0.0 {
-        format!("{:.1} GB", kb / 1024.0 / 1024.0)
-    } else {
-        "n/a".to_string()
-    }
-}
-
-/// CPU 型号 + 逻辑核数：/proc/cpuinfo（model name + processor 行数），
-/// 文件不可读时回退 std::thread::available_parallelism。
-fn cpuinfo() -> (String, usize) {
-    let mut cpu_model = String::from("n/a");
-    let mut cores = 0usize;
-    if let Ok(s) = std::fs::read_to_string("/proc/cpuinfo") {
-        for l in s.lines() {
-            if let Some(v) = l.strip_prefix("model name") {
-                cpu_model = v.trim().trim_start_matches(':').trim().to_string();
-            }
-        }
-        let logical = s.lines().filter(|l| l.starts_with("processor")).count();
-        if logical > 0 {
-            cores = logical;
-        }
-    }
-    if cores == 0 {
-        cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(0);
-    }
-    (cpu_model, cores)
-}
-
-/// GPU / 加速器探测：nvidia-smi → rocm-smi → 设备节点兜底。
-fn probe_gpu() -> String {
-    if let Some(name) = cmd_first_line("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"])
-    {
-        return format!("NVIDIA {}", name);
-    }
-    if let Some(line) = cmd_first_line("rocm-smi", &["--showproductname"]) {
-        let clean = line.split(':').next_back().unwrap_or(&line).trim();
-        if !clean.is_empty() {
-            return format!("AMD {}", clean);
-        }
-    }
-    if std::path::Path::new("/dev/nvidia0").exists() {
-        return "NVIDIA（/dev/nvidia0）".to_string();
-    }
-    if std::path::Path::new("/dev/kfd").exists() {
-        return "AMD ROCm（/dev/kfd）".to_string();
-    }
-    if std::path::Path::new("/dev/dri").exists() {
-        return "有显卡（/dev/dri）".to_string();
-    }
-    "无 / 未探测".to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fmt_gb_formats() {
-        assert_eq!(fmt_gb(16.0 * 1024.0 * 1024.0), "16.0 GB");
-        assert_eq!(fmt_gb(0.0), "n/a");
-    }
-
-    #[test]
-    fn parse_kb_parses_meminfo_line() {
-        assert_eq!(parse_kb("   16384 kB"), 16384.0);
-        assert_eq!(parse_kb("nonsense"), 0.0);
-    }
-
-    #[test]
-    fn probe_functions_never_panic() {
-        // 探测失败必须返回占位而非 panic（无卡/无 /proc 环境）
-        let h = host_info();
-        let _ = (&h.arch, &h.gpu);
-    }
-}
