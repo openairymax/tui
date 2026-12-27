@@ -3,14 +3,11 @@
 
 // Copyright (c) 2026 SPHARX Ltd. All Rights Reserved.
 //
-// 向导渲染：全屏居中、双语 footer、字段行（选中 ▸ / 编辑窗口 / 掩码）、
-// 选项行与说明换行。所有文案取自 `steps` 注册表，渲染层不再复制任何
-// 字段下标与默认文案（Unify Design SSoT）。
-
+// 向导渲染：圆角卡片、步骤轨道、字段行与键帽 footer；文案取自 steps（SSoT）。
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::engine::grid;
@@ -21,58 +18,93 @@ use super::state::WizardState;
 use super::steps::{form_step, FieldSpec, LANG_CHOICES, START_CHOICES, TOTAL_STEPS};
 use super::text::byte_to_char;
 
-/// 全屏渲染向导（首次运行 / /hiairy 时由 ui.rs 接管整个终端）。
+/// 全屏渲染向导：暖石主题圆角卡片 + 步骤轨道 + 键帽提示。
 pub fn render(f: &mut Frame, area: Rect, w: &WizardState) {
-    // 全屏填充背景：确保居中视图外无任何残留（视觉干净，居中明确）
     f.render_widget(
         Paragraph::new(Text::raw("")).style(Style::default().bg(style::bg())),
         area,
     );
 
-    let width = (area.width as usize).clamp(24, 78);
-    let mut lines: Vec<Line> = Vec::new();
+    if area.width < 28 || area.height < 8 {
+        render_compact(f, area, w);
+        return;
+    }
 
-    // build_* 返回当前选中行（选项/字段/动作位）在 lines 中的行号，
-    // 高度不足时以其为锚滚动窗口
+    let card_w = (area.width as usize).clamp(28, 76).min(area.width as usize);
+    let inner_w = card_w.saturating_sub(4).max(16);
+    let mut lines: Vec<Line> = Vec::new();
+    let active = match w.step {
+        1 => build_welcome(&mut lines, w, inner_w),
+        2 => build_start(&mut lines, w, inner_w),
+        _ => build_form(&mut lines, w, inner_w),
+    };
+    push_footer(&mut lines, w.step, inner_w, w.effective_lang.zh());
+
+    let max_h = area.height as usize;
+    let want_h = (lines.len() + 2).max(8).min(max_h);
+    let x = area.x + (area.width.saturating_sub(card_w as u16)) / 2;
+    let y = area.y + (area.height.saturating_sub(want_h as u16)) / 2;
+    let card = Rect {
+        x,
+        y,
+        width: card_w as u16,
+        height: want_h as u16,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(style::primary()))
+        .style(Style::default().bg(style::surface()))
+        .title(Line::from(vec![
+            Span::styled(
+                " ◈ AirymaxRT ",
+                Style::default()
+                    .fg(style::on_color())
+                    .bg(style::primary())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  首次启动 · Setup ", Style::default().fg(style::dim())),
+        ]));
+    let inner = block.inner(card);
+    f.render_widget(block, card);
+
+    let win = (inner.height as usize).max(1);
+    let view: Vec<Line> = if lines.len() <= win {
+        let pad = (win - lines.len()) / 2;
+        let mut v = vec![Line::raw(""); pad];
+        v.extend(lines);
+        v
+    } else {
+        let max_top = lines.len() - win;
+        let top = active.saturating_sub(2).min(max_top);
+        lines.into_iter().skip(top).take(win).collect()
+    };
+    f.render_widget(
+        Paragraph::new(Text::from(view))
+            .style(Style::default().bg(style::surface()).fg(style::text())),
+        inner,
+    );
+}
+
+fn render_compact(f: &mut Frame, area: Rect, w: &WizardState) {
+    let width = area.width as usize;
+    let height = area.height as usize;
+    let mut lines: Vec<Line> = Vec::new();
     let active = match w.step {
         1 => build_welcome(&mut lines, w, width),
         2 => build_start(&mut lines, w, width),
         _ => build_form(&mut lines, w, width),
     };
-    push_footer(&mut lines, w.step, width);
-
-    let x = area.x + (area.width.saturating_sub(width as u16)) / 2;
-    // 高度充足：整段垂直居中展示（历史行为，大终端不受影响）
-    let avail = area.height as usize;
-    if lines.len() <= avail {
-        let pad_top = area.height.saturating_sub(lines.len() as u16) / 2;
-        let body = Rect {
-            x,
-            y: area.y.saturating_add(pad_top),
-            width: width as u16,
-            height: area.height.saturating_sub(pad_top),
-        };
-        f.render_widget(
-            Paragraph::new(Text::from(lines)).style(Style::default().bg(style::bg())),
-            body,
-        );
-        return;
-    }
-    // 高度不足：纵向滚动窗口，顶部行 = 选中行 − 2 行余量（钳到可视范围）。
-    // 选中行（选项/字段/动作位）始终可见，↑/↓ 移动时窗口跟随，底部内容可达
-    let win = avail.max(1);
-    let max_top = lines.len() - win;
-    let top = active.saturating_sub(2).min(max_top);
-    let view: Vec<Line> = lines.iter().skip(top).take(win).cloned().collect();
-    let body = Rect {
-        x,
-        y: area.y,
-        width: width as u16,
-        height: area.height,
+    push_footer(&mut lines, w.step, width, w.effective_lang.zh());
+    let view = if lines.len() <= height {
+        lines
+    } else {
+        let top = active.saturating_sub(1).min(lines.len() - height);
+        lines.into_iter().skip(top).take(height).collect()
     };
     f.render_widget(
         Paragraph::new(Text::from(view)).style(Style::default().bg(style::bg())),
-        body,
+        area,
     );
 }
 
@@ -93,34 +125,29 @@ fn build_welcome(lines: &mut Vec<Line>, w: &WizardState, width: usize) -> usize 
         _ => "English",
     };
 
-    lines.push(Line::raw(""));
-    lines.push(centered("◈ AirymaxRT", width));
-    lines.push(Line::raw(""));
-    lines.push(centered("首次启动向导 · First-run Setup", width));
-    lines.push(centered(
-        &format!("步骤 1/{} · Step 1 of {}", TOTAL_STEPS, TOTAL_STEPS),
+    push_header(
+        lines,
+        1,
+        "欢迎使用 AirymaxRT",
+        Some("极境智能体运行平台 · AI Agent Runtime Platform"),
         width,
+    );
+    lines.push(centered_styled(
+        "请选择界面语言 · Choose language",
+        width,
+        Style::default().fg(style::text()).add_modifier(Modifier::BOLD),
     ));
-    lines.push(Line::raw(""));
-    lines.push(Line::raw(""));
-    lines.push(centered("欢迎使用 AirymaxRT · 首次启动向导", width));
-    lines.push(centered(
-        "AI Agent 运行时平台 · AI Agent Runtime Platform",
+    lines.push(centered_styled(
+        &format!("已检测到 · Detected: {}", detected_hint),
         width,
-    ));
-    lines.push(Line::raw(""));
-    lines.push(Line::raw(""));
-    lines.push(centered("请选择界面语言 · Choose language:", width));
-    lines.push(centered(
-        &format!("当前检测到 · Detected: {}", detected_hint),
-        width,
+        Style::default().fg(style::faint()),
     ));
     lines.push(Line::raw(""));
 
     let opt_start = lines.len();
     for (i, lang) in LANG_CHOICES.iter().enumerate() {
         let label = match lang {
-            Lang::Auto => format!("{}  [推荐]", lang.label()),
+            Lang::Auto => format!("{}  · 推荐", lang.label()),
             _ => lang.label().to_string(),
         };
         lines.push(option_line(i == w.choice_cursor, &label));
@@ -132,21 +159,19 @@ fn build_welcome(lines: &mut Vec<Line>, w: &WizardState, width: usize) -> usize 
 fn build_start(lines: &mut Vec<Line>, w: &WizardState, width: usize) -> usize {
     let zh = w.effective_lang.zh();
 
-    lines.push(Line::raw(""));
-    lines.push(centered("◈ AirymaxRT", width));
-    lines.push(Line::raw(""));
-    lines.push(centered(t(zh, ("首次启动向导", "First-run Setup")), width));
-    lines.push(centered(
-        &format!("步骤 2/{} · Step 2 of {}", TOTAL_STEPS, TOTAL_STEPS),
-        width,
-    ));
-    lines.push(Line::raw(""));
-    lines.push(Line::raw(""));
-    lines.push(centered(
+    push_header(
+        lines,
+        2,
         t(zh, ("想怎么开始？", "How would you like to start?")),
+        Some(t(
+            zh,
+            (
+                "选择配置方式，稍后可随时用 /hiairy 重开向导",
+                "Pick a path; reopen with /hiairy anytime",
+            ),
+        )),
         width,
-    ));
-    lines.push(Line::raw(""));
+    );
 
     let mut active = 0usize;
     for (i, c) in START_CHOICES.iter().enumerate() {
@@ -170,14 +195,13 @@ fn build_form(lines: &mut Vec<Line>, w: &WizardState, width: usize) -> usize {
     };
     let zh = w.effective_lang.zh();
 
-    step_header(lines, w.step, t(zh, spec.title), width);
-    match spec.subtitle {
-        Some(sub) => {
-            lines.push(centered(t(zh, sub), width));
-            lines.push(Line::raw(""));
-        }
-        None => lines.push(Line::raw("")),
-    }
+    push_header(
+        lines,
+        w.step,
+        t(zh, spec.title),
+        spec.subtitle.map(|s| t(zh, s)),
+        width,
+    );
 
     let visible = spec.visible(w.mode_local());
     let mut active = 0usize;
@@ -188,7 +212,6 @@ fn build_form(lines: &mut Vec<Line>, w: &WizardState, width: usize) -> usize {
         field_line(lines, w, pos, idx, &spec.fields[idx], zh);
         lines.push(Line::raw(""));
     }
-    lines.push(Line::raw(""));
     if w.field_cursor >= visible.len() {
         active = lines.len();
     }
@@ -199,16 +222,76 @@ fn build_form(lines: &mut Vec<Line>, w: &WizardState, width: usize) -> usize {
     active
 }
 
-/// 表单步骤标题（◈ 标志 + 标题 + 步骤计数）。
-fn step_header(lines: &mut Vec<Line>, step: u8, title: &str, width: usize) {
+/// 卡片内页眉：步骤轨道 + 主标题 + 说明 + 细分割线。
+fn push_header(
+    lines: &mut Vec<Line>,
+    step: u8,
+    title: &str,
+    subtitle: Option<&str>,
+    width: usize,
+) {
     lines.push(Line::raw(""));
-    lines.push(centered("◈ AirymaxRT", width));
+    lines.push(step_rail(step, width));
     lines.push(Line::raw(""));
-    lines.push(centered(
-        &format!("首次启动向导 · {}（步骤 {}/{}）", title, step, TOTAL_STEPS),
+    lines.push(centered_styled(
+        title,
         width,
+        Style::default()
+            .fg(style::primary())
+            .add_modifier(Modifier::BOLD),
+    ));
+    if let Some(sub) = subtitle {
+        for piece in grid::wrap(sub, width) {
+            lines.push(centered_styled(
+                &piece,
+                width,
+                Style::default().fg(style::dim()),
+            ));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(centered_styled(
+        &"─".repeat(width.saturating_sub(8).clamp(8, 44)),
+        width,
+        Style::default().fg(style::border()),
     ));
     lines.push(Line::raw(""));
+}
+
+/// 步骤轨道：已完成 ● / 当前 ◉ / 待完成 ○，右侧显示序号。
+fn step_rail(step: u8, width: usize) -> Line<'static> {
+    let step = step.max(1);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for i in 1..=TOTAL_STEPS {
+        if i > 1 {
+            spans.push(Span::styled("─", Style::default().fg(style::faint())));
+        }
+        let (mark, color) = if i < step {
+            ("●", style::primary())
+        } else if i == step {
+            ("◉", style::accent())
+        } else {
+            ("○", style::faint())
+        };
+        spans.push(Span::styled(
+            mark,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("  步骤 {} / {}", step, TOTAL_STEPS),
+        Style::default().fg(style::dim()),
+    ));
+    let used = grid::line_w(&spans);
+    let pad = width.saturating_sub(used) / 2;
+    let mut out = vec![Span::raw(" ".repeat(pad))];
+    out.extend(spans);
+    Line::from(out)
+}
+
+fn centered_styled(text: &str, width: usize, style: Style) -> Line<'static> {
+    let pad = width.saturating_sub(grid::width(text)) / 2;
+    Line::from(Span::styled(format!("{}{}", " ".repeat(pad), text), style))
 }
 
 /// 单个表单字段行：`▸ 标签[值]` + 编辑光标 + 说明。
@@ -222,15 +305,16 @@ fn field_line(
 ) {
     let selected = w.field_cursor == pos;
     let editing = selected && w.editing;
-    let (marker, mstyle) = if selected {
+    let (bar, marker, mstyle) = if selected {
         (
+            "▌",
             "▸",
             Style::default()
                 .fg(style::primary())
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        (" ", Style::default().fg(style::dim()))
+        (" ", " ", Style::default().fg(style::dim()))
     };
     let raw = w.form.get(idx).map(|x| x.value.as_str()).unwrap_or("");
     let value = if editing {
@@ -246,29 +330,45 @@ fn field_line(
     let value_style = if editing {
         Style::default()
             .fg(style::primary())
+            .bg(style::surface_3())
             .add_modifier(Modifier::BOLD)
     } else if value.is_empty() {
-        Style::default().fg(style::faint())
+        Style::default().fg(style::faint()).bg(style::surface_2())
     } else {
-        Style::default().fg(style::text())
+        Style::default().fg(style::text()).bg(style::surface_2())
     };
     let label_w = if zh { 10 } else { 12 };
     lines.push(Line::from(vec![
-        Span::styled(format!("    {} ", marker), mstyle),
+        Span::styled(
+            format!("{} {} ", bar, marker),
+            Style::default()
+                .fg(style::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             format!("{:<w$}", t(zh, f.label), w = label_w),
-            Style::default().fg(if selected {
-                style::primary()
-            } else {
-                style::dim()
-            }),
+            Style::default()
+                .fg(if selected {
+                    style::primary()
+                } else {
+                    style::dim()
+                })
+                .add_modifier(if selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
-        Span::styled(format!("[{}]", value), value_style),
+        Span::styled(format!(" [ {} ]", value), value_style),
+        Span::styled(" ", Style::default().bg(style::surface())),
     ]));
     if !editing {
         for dl in desc_lines(t(zh, f.hint), 64) {
             lines.push(dl);
         }
+    }
+    if selected {
+        lines.push(Line::raw(""));
     }
 }
 
@@ -306,51 +406,79 @@ fn masked_value(raw: &str) -> String {
     }
 }
 
-/// 底部操作提示（表单步骤双语两行；选项步骤同上）。
-fn push_footer(lines: &mut Vec<Line>, step: u8, width: usize) {
+/// 底部键帽提示：按当前语言单行展示，减少视觉噪声。
+fn push_footer(lines: &mut Vec<Line>, step: u8, width: usize, zh: bool) {
     lines.push(Line::raw(""));
-    if step >= 3 {
-        lines.push(centered(
-            "↑↓ 选择字段 · Enter 编辑/切换 · ←→ 移动插入点 · Tab 循环 · 支持粘贴 · Esc 返回",
-            width,
-        ));
-        lines.push(centered(
-            "↑↓ Select · Enter Edit/Toggle · ←→ Move cursor · Tab Cycles · Paste ok · Esc Back",
-            width,
-        ));
+    let items: &[(&str, &str)] = if step >= 3 {
+        if zh {
+            &[
+                ("↑↓", "字段"),
+                ("Enter", "编辑/切换"),
+                ("Tab", "下一项"),
+                ("Esc", "返回"),
+            ]
+        } else {
+            &[
+                ("↑↓", "Field"),
+                ("Enter", "Edit/Toggle"),
+                ("Tab", "Next"),
+                ("Esc", "Back"),
+            ]
+        }
+    } else if zh {
+        &[("↑↓", "移动"), ("1-3", "直达"), ("Enter", "确认"), ("Esc", "跳过")]
     } else {
-        lines.push(centered(
-            "↑↓ 移动 · 1-3 直达 · Enter 确认 · Esc 跳过",
-            width,
+        &[
+            ("↑↓", "Move"),
+            ("1-3", "Select"),
+            ("Enter", "Confirm"),
+            ("Esc", "Skip"),
+        ]
+    };
+    let mut spans = Vec::new();
+    for (i, (key, desc)) in items.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ·  ", Style::default().fg(style::faint())));
+        }
+        spans.push(Span::styled(
+            format!(" {} ", key),
+            Style::default()
+                .fg(style::accent())
+                .bg(style::surface_2())
+                .add_modifier(Modifier::BOLD),
         ));
-        lines.push(centered(
-            "↑↓ Move · 1-3 Select · Enter Confirm · Esc Skip",
-            width,
+        spans.push(Span::styled(
+            format!(" {}", desc),
+            Style::default().fg(style::dim()),
         ));
     }
+    let used = grid::line_w(&spans);
+    let pad = width.saturating_sub(used) / 2;
+    let mut out = vec![Span::raw(" ".repeat(pad))];
+    out.extend(spans);
+    lines.push(Line::from(out));
 }
 
-/// 水平居中（按 unicode 显示宽度补空格）
-fn centered(text: &str, width: usize) -> Line<'static> {
-    let w = grid::width(text);
-    let pad = width.saturating_sub(w) / 2;
-    Line::from(format!("{}{}", " ".repeat(pad), text))
-}
-
-/// 选项行：选中 → ▸ 晶蓝加粗；未选中 → 灰暗
+/// 选项行：选中 → 侧边强调条 + ▸ 主色加粗；未选中 → 灰暗
 fn option_line(selected: bool, text: &str) -> Line<'static> {
-    let (marker, style) = if selected {
+    let (bar, marker, style) = if selected {
         (
+            "▌",
             "▸",
             Style::default()
                 .fg(style::primary())
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        (" ", Style::default().fg(style::dim()))
+        (" ", " ", Style::default().fg(style::dim()))
     };
     Line::from(vec![
-        Span::styled(format!("    {} ", marker), style),
+        Span::styled(
+            format!(" {} {} ", bar, marker),
+            Style::default()
+                .fg(style::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(text.to_string(), style),
     ])
 }
