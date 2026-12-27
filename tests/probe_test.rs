@@ -53,5 +53,5 @@ fn probe_reports_resolved_airy_home() {
     let got: serde_json::Value = serde_json::from_str(stdout.trim()).expect("探针帧必须是合法 JSON");
     assert_eq!(got["airy_home"], home.display().to_string());
     // 未显式给 --gateway-url 时回落到 gateway.port 缺失的默认端口。
-    assert_eq!(got["gateway"], "http://127.0.0.1:8080");
+    assert_eq!(got["gateway"], "http://127.0.0.1:2027");
 }

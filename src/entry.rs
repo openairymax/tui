@@ -50,7 +50,7 @@ use crate::{engine, keys, present, style};
 )]
 struct Cli {
     /// Gateway API base URL（缺省：读取 $AIRY_HOME/run/gateway.port 实际端口，
-    /// 再回退 http://127.0.0.1:8080）
+    /// 再回退 http://127.0.0.1:2027，与 airy_defaults.h 的默认端口一致）
     #[arg(long, env = "AGENTRT_GATEWAY_URL")]
     gateway_url: Option<String>,
 
@@ -74,7 +74,7 @@ struct Cli {
 }
 
 /// 0.1.6h：gateway 实际端口兜底。完整启动器在端口漂移后把实际端口
-/// 固化到 $AIRY_HOME/run/gateway.port；此处读取之（仅数字），缺省 8080。
+/// 固化到 $AIRY_HOME/run/gateway.port；此处读取之（仅数字），缺省 2027。
 /// 固定 127.0.0.1：localhost 可能解析到 ::1，而 gateway 只绑 IPv4，
 /// 新安装"网关拉取不到"的常见根因。
 fn default_gateway_url() -> String {
@@ -83,7 +83,7 @@ fn default_gateway_url() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "8080".to_string());
+        .unwrap_or_else(|| "2027".to_string());
     format!("http://127.0.0.1:{port}")
 }
 
@@ -123,20 +123,26 @@ fn resolve_agent_file(arg: Option<&str>) -> Option<String> {
         if let Ok(abs) = p.canonicalize() {
             return Some(abs.to_string_lossy().to_string());
         }
-        let alt = if arg.contains('/') {
-            home.join(arg)
+        let mut alts = Vec::new();
+        if arg.contains('/') {
+            alts.push(home.join(arg));
         } else {
-            home.join("agents").join(format!("{arg}.json"))
-        };
-        if let Ok(abs) = alt.canonicalize() {
-            return Some(abs.to_string_lossy().to_string());
+            alts.push(home.join("agents").join(format!("{arg}.agent.yaml")));
+            alts.push(home.join("agents").join(format!("{arg}.json")));
+        }
+        for alt in &alts {
+            if let Ok(abs) = alt.canonicalize() {
+                return Some(abs.to_string_lossy().to_string());
+            }
         }
         let code = engine::exit::Code::Usage;
         engine::exit::record("agent", code);
         error!("agent_file 无法解析：{}（AIRY_HOME={}）", arg, home.display());
         eprintln!("❌ 找不到 agent 文件：{}", arg);
         eprintln!("   已尝试：{}", p.display());
-        eprintln!("   已尝试：{}", alt.display());
+        for a in &alts {
+            eprintln!("   已尝试：{}", a.display());
+        }
         eprintln!("   请传入存在的绝对路径，或改用 bare agent id。");
         eprintln!("❌ {}（退出码 {}）", code.human(), code.code());
         std::process::exit(code.code());
@@ -251,7 +257,7 @@ pub async fn run() {
     info!("══════════════════════════════════════════");
 
     // 0.1.6h 修复：gateway 实际端口从 run/gateway.port 读取（完整启动器在
-    // 端口漂移后固化；缺省 8080），并固定 127.0.0.1（localhost 可能解析
+    // 端口漂移后固化；缺省 2027），并固定 127.0.0.1（localhost 可能解析
     // 到 ::1，而 gateway 只绑 IPv4 → 新安装"网关拉取不到"根因之一）。
     let gateway_url = pick_gateway_url(cli.gateway_url.as_deref());
     info!("CLI args parsed:");

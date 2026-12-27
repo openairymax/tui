@@ -70,11 +70,19 @@ pub(crate) fn cli_bin() -> String {
     if env_present {
         crate::paths::airy_home()
             .join("bin")
-            .join("airy_cli")
+            .join(cli_name())
             .to_string_lossy()
             .into_owned()
     } else {
-        "airy_cli".to_string()
+        cli_name().to_string()
+    }
+}
+
+fn cli_name() -> &'static str {
+    if cfg!(windows) {
+        "airy_cli.exe"
+    } else {
+        "airy_cli"
     }
 }
 
@@ -198,9 +206,10 @@ mod tests {
     fn cli_spec_matches_d15_outlet() {
         let home = Home::new("evspec");
         let spec = Spec::cli();
+        let bin = if cfg!(windows) { "airy_cli.exe" } else { "airy_cli" };
         assert_eq!(
             std::path::Path::new(&spec.prog),
-            home.path().join("bin").join("airy_cli")
+            home.path().join("bin").join(bin)
         );
         assert_eq!(spec.args, vec!["--events", "ndjson"]);
     }
@@ -213,7 +222,8 @@ mod tests {
         let saved_user = std::env::var_os("HOME");
         std::env::remove_var("AIRY_HOME");
         std::env::remove_var("HOME");
-        assert_eq!(cli_bin(), "airy_cli");
+        let bin = if cfg!(windows) { "airy_cli.exe" } else { "airy_cli" };
+        assert_eq!(cli_bin(), bin);
         if let Some(v) = saved_home {
             std::env::set_var("AIRY_HOME", v);
         }
