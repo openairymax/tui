@@ -210,9 +210,6 @@ impl App {
                 }
             ),
         );
-        if r.error.is_none() {
-            self.notify_config_reload();
-        }
     }
 
     /// 当前会话在 tab 列表中的索引（None = 主会话，即槽 0）。
