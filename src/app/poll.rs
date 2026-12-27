@@ -204,6 +204,31 @@ impl App {
                 None => self.ops_q = Some(OpsStage::Call),
             },
             Some(st @ OpsStage::Daemons { .. }) => self.poll_ops_daemons(st),
+            Some(OpsStage::Reload) => match self.take_query("cfg.reload") {
+                Some(Ok(v)) => {
+                    self.mark_landed(Lane::Poll);
+                    if !v.get("applied").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        self.add_message(
+                            MessageRole::System,
+                            "模型配置已写入，但 llm_d 尚未完成重载；请稍后重试对话，或重启 airymaxrt 使其生效。".to_string(),
+                        );
+                    }
+                }
+                Some(Err(e)) => {
+                    self.mark_landed(Lane::Poll);
+                    self.add_message(
+                        MessageRole::System,
+                        format!("模型配置热重载失败：{}（重启 airymaxrt 后生效）", e),
+                    );
+                }
+                None if !self.pipe_alive() => {
+                    self.add_message(
+                        MessageRole::System,
+                        "模型配置热重载未送达：事件管道不可用（重启 airymaxrt 后生效）".to_string(),
+                    );
+                }
+                None => self.ops_q = Some(OpsStage::Reload),
+            },
         }
     }
 

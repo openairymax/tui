@@ -277,6 +277,20 @@ impl App {
         }
     }
 
+    /// 配置写入后请求 llm_d 按 SIGHUP 同源路径重载（首次向导 / `/config`）。
+    /// 成功静默，仅在失败时由 poll_ops 告知用户；避开运维命令回显噪声。
+    pub(super) fn notify_config_reload(&mut self) {
+        if self.ops_q.is_some() || !self.pipe_alive() {
+            return;
+        }
+        if self
+            .send_query("cfg.reload", "llm.reload_config", &serde_json::json!({}))
+            .is_ok()
+        {
+            self.ops_q = Some(OpsStage::Reload);
+        }
+    }
+
     /// /rpc <ns>.<method> [json]：通用 JSON-RPC 直调（对齐 C CLI /rpc）。
     pub(super) fn cmd_rpc(&mut self, input: &str) {
         let rest = input[5..].trim().to_string();
@@ -524,6 +538,8 @@ pub(super) enum OpsStage {
     },
     /// 通用单方法调用（/rpc /agents /tools /models 等）
     Call,
+    /// 配置写入后的 llm_d 热重载（成功静默，失败才上屏）
+    Reload,
 }
 
 /// 命中列表文本（对话区呈现）：总览 + 每命中「分数 · id · 正文首行」。
