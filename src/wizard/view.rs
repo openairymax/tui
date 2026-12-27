@@ -305,17 +305,7 @@ fn field_line(
 ) {
     let selected = w.field_cursor == pos;
     let editing = selected && w.editing;
-    let (bar, marker, mstyle) = if selected {
-        (
-            "▌",
-            "▸",
-            Style::default()
-                .fg(style::primary())
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        (" ", " ", Style::default().fg(style::dim()))
-    };
+    let (bar, marker) = if selected { ("▌", "▸") } else { (" ", " ") };
     let raw = w.form.get(idx).map(|x| x.value.as_str()).unwrap_or("");
     let value = if editing {
         // 编辑态：窗口跟随插入点滚动——长文本（API Key / base_url）不截断，

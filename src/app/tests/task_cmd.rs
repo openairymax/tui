@@ -5,8 +5,6 @@
 //
 // 显式 /task 命令解析：与普通聊天/相似前缀命令区分，目标保真。
 
-use super::*;
-
 #[test]
 fn task_cmd_parses_goal_case_insensitive() {
     let r = crate::app::task::parse_task_cmd("/TASK  读取配置并汇总  ").unwrap();
