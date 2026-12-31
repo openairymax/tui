@@ -37,17 +37,16 @@ fn assert_allowed_lib(name: &str) {
 }
 
 fn main() {
-    // 版本号 SSoT（2.6.2 Unify Design）：单一来源为 agentrt/VERSION 文件。
-    // CI 布局（release 兄弟仓克隆：agent-workload/sdk/tui 与 agentrt/ 非
-    // 邻接）下伞仓相对路径 ../../agentrt/VERSION 不存在，故支持
-    // AIRY_RT_VERSION_FILE env 显式注入（build-tui.sh / release.yml 导出）；
+    // 版本号 SSoT（2.6.2 Unify Design）：单一来源为伞仓根 agent-workload/VERSION。
+    // sdk/tui 相对伞仓根为 ../../VERSION（本地伞仓与 CI mirror 布局一致），
+    // 同时支持 AIRY_RT_VERSION_FILE env 显式注入（build-tui.sh / release.yml）；
     // 读取失败时降级 CARGO_PKG_VERSION。
     let version = std::env::var("AIRY_RT_VERSION_FILE")
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .or_else(|| {
             std::fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agentrt/VERSION"),
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../VERSION"),
             )
             .ok()
         })
@@ -57,7 +56,7 @@ fn main() {
     if let Ok(vf) = std::env::var("AIRY_RT_VERSION_FILE") {
         println!("cargo:rerun-if-changed={vf}");
     }
-    println!("cargo:rerun-if-changed=../../agentrt/VERSION");
+    println!("cargo:rerun-if-changed=../../VERSION");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=AIRY_RT_VERSION={version}");
 }
