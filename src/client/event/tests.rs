@@ -169,8 +169,9 @@ fn child_snapshot() {
         r#"{"schema":1,"seq":1,"ts":1,"type":"message","payload":{"data":{"role":"assistant","content":"before"}}}"#,
     );
     emit(
-        r#"{"schema":1,"seq":2,"ts":2,"type":"snapshot","payload":{"state":"running","last_seq":1,"recent":[{"type":"message","payload":{"data":{"role":"assistant","content":"recent"}}}]}}"#,
+        r#"{"schema":1,"seq":2,"ts":2,"type":"snapshot","payload":{"state":"running","last_seq":2,"recent":[{"seq":1,"type":"message","payload":{"data":{"role":"assistant","content":"before"}}},{"seq":2,"type":"message","payload":{"data":{"role":"assistant","content":"recent"}}}]}}"#,
     );
+    emit(r#"{"schema":1,"seq":2,"ts":2,"type":"heartbeat","payload":{}}"#);
     std::thread::sleep(Duration::from_millis(150));
     std::process::exit(0);
 }

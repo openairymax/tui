@@ -96,6 +96,7 @@ struct State {
     gap_audit: Option<LineLog>,
     queries: HashMap<String, Value>,
     stderr: VecDeque<StderrLine>,
+    replay_upto: u64,
     last_seq: u64,
     last_ts: u64,
     bad: u64,
@@ -135,6 +136,7 @@ impl EventClient {
             gap_audit: gap::open_audit(),
             queries: HashMap::new(),
             stderr: VecDeque::new(),
+            replay_upto: 0,
             last_seq,
             last_ts: 0,
             bad: 0,
@@ -335,12 +337,14 @@ fn pump(out: ChildStdout, state: Arc<Mutex<State>>) {
         };
         let mut s = lock(&state);
         s.bad = frames.bad();
-        // 断点明细入台账（X1-09a）：计数在 Watch，区间与时刻在本层留存，
-        // 有界队列满后丢最旧，不会随断网时长膨胀。
-        if let Some(v) = s.watch.feed(env.seq) {
-            s.gaps.note(v, env.ts.saturating_mul(1_000));
+        let snap = env.kind == "snapshot";
+        // 快照直写不消费 CLI 事件序号：不推进水位，避免与随后补发帧乱序。
+        if !snap {
+            if let Some(v) = s.watch.feed(env.seq) {
+                s.gaps.note(v, env.ts.saturating_mul(1_000));
+            }
+            s.last_seq = s.last_seq.max(env.seq);
         }
-        s.last_seq = s.last_seq.max(env.seq);
         s.last_ts = s.last_ts.max(env.ts);
         if env.kind == "query_result" {
             if let Some(id) = env.payload["id"].as_str() {
@@ -348,12 +352,19 @@ fn pump(out: ChildStdout, state: Arc<Mutex<State>>) {
             }
             continue;
         }
-        let snap_recent = if env.kind == "snapshot" {
+        let snap_recent = if snap {
             env.payload.get("recent").cloned()
         } else {
             None
         };
-        let snap_seq = env.seq;
+        let snap_cursor = if snap {
+            env.payload
+                .get("last_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(s.last_seq)
+        } else {
+            0
+        };
         let snap_ts = env.ts;
         let events = map::events(env);
         if events.is_empty() && snap_recent.is_none() {
@@ -365,8 +376,11 @@ fn pump(out: ChildStdout, state: Arc<Mutex<State>>) {
         }
         if let Some(items) = snap_recent {
             if let Some(arr) = items.as_array() {
-                replay_recent(arr, snap_seq, snap_ts, &mut s.proj);
+                replay_recent(arr, snap_cursor, snap_ts, &mut s);
             }
+        }
+        if !snap {
+            s.replay_upto = s.replay_upto.max(s.last_seq);
         }
     }
     let mut s = lock(&state);
@@ -414,16 +428,23 @@ fn read_err(err: ChildStderr, state: Arc<Mutex<State>>) {
     }
 }
 
-/// 快照 recent 回放：按类型重新归域并折进投影，不推进 WATERMARK。
-fn replay_recent(items: &[Value], seq: u64, ts: u64, proj: &mut Projection) {
+/// 快照 recent 回放：只补 cursor 内尚未落表的事件，避免与实时补发重复。
+fn replay_recent(items: &[Value], cursor: u64, ts: u64, s: &mut State) {
     for item in items {
+        let Some(seq) = item.get("seq").and_then(Value::as_u64) else {
+            continue;
+        };
+        if seq == 0 || seq <= s.replay_upto || seq > cursor {
+            continue;
+        }
         let Some(kind) = item.get("type").and_then(Value::as_str) else {
             continue;
         };
         let payload = item.get("payload").unwrap_or(item);
         for body in map::bodies(kind, payload, seq) {
-            proj.apply(&Event { seq, ts, body });
+            s.proj.apply(&Event { seq, ts, body });
         }
+        s.replay_upto = s.replay_upto.max(seq);
     }
 }
 
