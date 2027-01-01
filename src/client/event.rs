@@ -348,13 +348,25 @@ fn pump(out: ChildStdout, state: Arc<Mutex<State>>) {
             }
             continue;
         }
+        let snap_recent = if env.kind == "snapshot" {
+            env.payload.get("recent").cloned()
+        } else {
+            None
+        };
+        let snap_seq = env.seq;
+        let snap_ts = env.ts;
         let events = map::events(env);
-        if events.is_empty() {
+        if events.is_empty() && snap_recent.is_none() {
             s.unknown = s.unknown.saturating_add(1);
             continue;
         }
         for ev in &events {
             s.proj.apply(ev);
+        }
+        if let Some(items) = snap_recent {
+            if let Some(arr) = items.as_array() {
+                replay_recent(arr, snap_seq, snap_ts, &mut s.proj);
+            }
         }
     }
     let mut s = lock(&state);
@@ -399,6 +411,19 @@ fn read_err(err: ChildStderr, state: Arc<Mutex<State>>) {
             s.stderr.pop_front();
         }
         s.stderr.push_back(item);
+    }
+}
+
+/// 快照 recent 回放：按类型重新归域并折进投影，不推进 WATERMARK。
+fn replay_recent(items: &[Value], seq: u64, ts: u64, proj: &mut Projection) {
+    for item in items {
+        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let payload = item.get("payload").unwrap_or(item);
+        for body in map::bodies(kind, payload, seq) {
+            proj.apply(&Event { seq, ts, body });
+        }
     }
 }
 

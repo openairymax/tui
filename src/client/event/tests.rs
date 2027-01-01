@@ -154,9 +154,25 @@ fn child() {
         Ok("hello7") => child_hello(7),
         Ok("query") => child_query(),
         Ok("stderr") => child_stderr(),
+        Ok("snapshot") => child_snapshot(),
         Ok("hang") => std::thread::sleep(Duration::from_secs(30)),
         _ => {}
     }
+}
+
+/// 快照角色：先发一条消息，再用带 typed recent 的快照刷新状态。
+fn child_snapshot() {
+    if !line().contains("\"hello\"") {
+        std::process::exit(2);
+    }
+    emit(
+        r#"{"schema":1,"seq":1,"ts":1,"type":"message","payload":{"data":{"role":"assistant","content":"before"}}}"#,
+    );
+    emit(
+        r#"{"schema":1,"seq":2,"ts":2,"type":"snapshot","payload":{"state":"running","last_seq":1,"recent":[{"type":"message","payload":{"data":{"role":"assistant","content":"recent"}}}]}}"#,
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    std::process::exit(0);
 }
 
 /// 诊断角色：握手后向 stderr 写一条错误，再发心跳并短暂停留。
@@ -201,6 +217,17 @@ fn captures_cli_stderr_as_error() {
     let line = found.expect("应捕获 CLI stderr 诊断行");
     assert_eq!(line.level, "ERROR");
     assert!(line.text.contains("stderr probe"));
+    let _ = c.stop(Duration::from_secs(5));
+}
+
+/// 快照帧按 recent 回放补历史，且快照状态不清理已入表的消息。
+#[test]
+fn snapshot_replays_recent_and_keeps_history() {
+    let c = EventClient::start(&spec("snapshot")).expect("事件客户端可起");
+    until("快照与 recent 回放完成", || c.stats().watermark >= 2);
+    let snap = c.snapshot();
+    assert_eq!(snap.msgs().len(), 2, "既有消息保留，recent 追加一条");
+    assert_eq!(snap.phase(), Phase::Running);
     let _ = c.stop(Duration::from_secs(5));
 }
 
