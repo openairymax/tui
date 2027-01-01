@@ -190,9 +190,19 @@ impl App {
     /// 本方法每拍由主循环调用：`try_wait` 微秒级；死亡即留原因、弹提示，
     /// 并交由下一次 `start_turn` 懒重挂（瞬时崩溃可自愈，不吞轮次）。
     pub fn poll_backend(&mut self) {
-        let Some(ev) = self.ev.as_ref() else {
+        let Some(ev) = self.ev.clone() else {
             return;
         };
+        let mut critical = None;
+        for line in ev.drain_stderr() {
+            if line.level == "ERROR" {
+                critical = Some(line.text.clone());
+            }
+            self.add_log(line.level, format!("airy_cli: {}", line.text));
+        }
+        if let Some(text) = critical {
+            self.toast(format!("CLI 错误：{}", crate::engine::grid::clip(&text, 80)));
+        }
         if ev.alive() {
             return;
         }

@@ -153,9 +153,21 @@ fn child() {
         Ok("messy") => child_messy(),
         Ok("hello7") => child_hello(7),
         Ok("query") => child_query(),
+        Ok("stderr") => child_stderr(),
         Ok("hang") => std::thread::sleep(Duration::from_secs(30)),
         _ => {}
     }
+}
+
+/// 诊断角色：握手后向 stderr 写一条错误，再发心跳并短暂停留。
+fn child_stderr() {
+    if !line().contains("\"hello\"") {
+        std::process::exit(2);
+    }
+    eprintln!("ERROR: stderr probe");
+    emit(r#"{"schema":1,"seq":1,"ts":1,"type":"heartbeat","payload":{}}"#);
+    std::thread::sleep(Duration::from_millis(100));
+    std::process::exit(0);
 }
 
 /// 会话角色：读 hello → 回心跳；读 prompt → 回开跑与收口。
@@ -170,6 +182,26 @@ fn child_session() {
     emit(r#"{"schema":1,"seq":2,"ts":2,"type":"run_start","payload":{"task_id":"t1"}}"#);
     emit(r#"{"schema":1,"seq":3,"ts":3,"type":"run_end","payload":{"data":{"status":"completed","reason":"done","usage":{}}}}"#);
     std::process::exit(0);
+}
+
+/// CLI 的 stderr 诊断行被捕获并按级别入队，错误行标记为 ERROR。
+#[test]
+fn captures_cli_stderr_as_error() {
+    let c = EventClient::start(&spec("stderr")).expect("事件客户端可起");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = None;
+    while Instant::now() < deadline {
+        let lines = c.drain_stderr();
+        if let Some(line) = lines.into_iter().next() {
+            found = Some(line);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let line = found.expect("应捕获 CLI stderr 诊断行");
+    assert_eq!(line.level, "ERROR");
+    assert!(line.text.contains("stderr probe"));
+    let _ = c.stop(Duration::from_secs(5));
 }
 
 /// 脏流角色：坏行、旧版本帧、跳号与未识别类型各一。

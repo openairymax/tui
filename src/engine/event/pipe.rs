@@ -22,7 +22,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io::{self, Write};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// 停止宽限期：CLI 收到 EOF 后要补齐终态帧，给足写预算再强杀。
@@ -93,14 +93,13 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
-    /// 起子进程并接上三根管道。stderr 丢弃：人类可读输出属于 CLI 直出的
-    /// 终端画面，混进 alt screen 只会污染渲染。
+    /// 起子进程并接上三根管道；stderr 由读取器捕获入 TUI 日志面板。
     pub(crate) fn spawn(spec: &Spec) -> io::Result<Self> {
         let mut cmd = Command::new(&spec.prog);
         cmd.args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for (key, val) in &spec.env {
             cmd.env(key, val);
         }
@@ -112,6 +111,11 @@ impl Feed {
     /// 取走 stdout 读端：帧读取器是唯一持有者，重复调用返回 `None`。
     pub(crate) fn take_out(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
+    }
+
+    /// 取走 stderr 读端：诊断读取器独占，重复调用返回 `None`。
+    pub(crate) fn take_err(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// 写一行输入帧（自动补换行并刷出）。子进程先退时返回 BrokenPipe；

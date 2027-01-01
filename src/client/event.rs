@@ -34,9 +34,9 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::collections::HashMap;
-use std::io::{self, BufReader};
-use std::process::{ChildStdout, ExitStatus};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufRead, BufReader};
+use std::process::{ChildStderr, ChildStdout, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -81,13 +81,21 @@ struct Inner {
     reader: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// 折叠状态：投影、序号断言器、断点台账、查询应答与丢弃计数。
+/// 一条 CLI stderr 诊断：级别由文本前缀/关键词判定，供日志面板分级展示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StderrLine {
+    pub(crate) level: &'static str,
+    pub(crate) text: String,
+}
+
+/// 折叠状态：投影、序号断言器、断点台账、查询应答、诊断与丢弃计数。
 struct State {
     proj: Projection,
     watch: Watch,
     gaps: Gaps,
     gap_audit: Option<LineLog>,
     queries: HashMap<String, Value>,
+    stderr: VecDeque<StderrLine>,
     last_seq: u64,
     last_ts: u64,
     bad: u64,
@@ -118,6 +126,7 @@ impl EventClient {
         let out = feed
             .take_out()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "事件源 stdout 读端缺失"))?;
+        let err = feed.take_err();
 
         let state = Arc::new(Mutex::new(State {
             proj: Projection::new(),
@@ -125,6 +134,7 @@ impl EventClient {
             gaps: Gaps::new(),
             gap_audit: gap::open_audit(),
             queries: HashMap::new(),
+            stderr: VecDeque::new(),
             last_seq,
             last_ts: 0,
             bad: 0,
@@ -132,6 +142,12 @@ impl EventClient {
             unknown: 0,
             ended: false,
         }));
+        if let Some(err) = err {
+            let err_state = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("airy-stderr".into())
+                .spawn(move || read_err(err, err_state));
+        }
         let reader = std::thread::Builder::new()
             .name("airy-events".into())
             .spawn({
@@ -199,6 +215,12 @@ impl EventClient {
     /// 摘取一条查询应答（`{"id","ok","result"|"error"}`），取走即删。
     pub(crate) fn take_query(&self, id: &str) -> Option<Value> {
         lock(&self.inner.state).queries.remove(id)
+    }
+
+    /// 取走自上次调用以来捕获的 CLI stderr 诊断行（分级结果）。
+    pub(crate) fn drain_stderr(&self) -> Vec<StderrLine> {
+        let mut s = lock(&self.inner.state);
+        s.stderr.drain(..).collect()
     }
 
     /// 回应审批并把本地裁决折进投影：同一请求只可能有一个结论。
@@ -346,6 +368,38 @@ fn pump(out: ChildStdout, state: Arc<Mutex<State>>) {
         gaps.flush_to(log);
     }
     s.ended = true;
+}
+
+/// CLI stderr 级别判定：无法解析的普通输出降为 INFO，错误关键词升为 ERROR。
+fn level_of(line: &str) -> &'static str {
+    let up = line.to_ascii_uppercase();
+    if up.contains("ERROR") || up.contains("FATAL") || up.contains("PANIC") || line.contains("失败")
+    {
+        "ERROR"
+    } else if up.contains("WARN") || line.contains("警告") {
+        "WARN"
+    } else {
+        "INFO"
+    }
+}
+
+/// stderr 读取线程：逐行入有界队列，EOF 或子进程回收时自然退出。
+fn read_err(err: ChildStderr, state: Arc<Mutex<State>>) {
+    for line in BufReader::new(err).lines().map_while(Result::ok) {
+        let text = line.trim_end().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let item = StderrLine {
+            level: level_of(&text),
+            text,
+        };
+        let mut s = lock(&state);
+        if s.stderr.len() >= 128 {
+            s.stderr.pop_front();
+        }
+        s.stderr.push_back(item);
+    }
 }
 
 /// 取锁并吞掉毒化：锁内只有计数器与纯数据，前一个 panic 不影响后续读取。
