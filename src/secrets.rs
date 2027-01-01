@@ -52,17 +52,18 @@ fn read_all_at(path: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// 值脱敏：仅保留后 4 位（如 `sk-…abcd`）；空值返回空；短值（≤4）返回 `***`。
+/// 值脱敏：仅保留后 4 位（如 `sk-****abcd`）；空值返回空；短值（≤8）返回 `***`。
 pub fn mask(value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
     let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 4 {
+    if chars.len() <= 8 {
         return "***".to_string();
     }
     let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("…{}", tail)
+    let prefix = if value.starts_with("sk-") { "sk-" } else { "" };
+    format!("{}****{}", prefix, tail)
 }
 
 /// 设置 / 更新一个 API Key：写回 secrets.env（文件权限收紧为 600，Unix）。
@@ -188,7 +189,9 @@ mod tests {
     #[test]
     fn mask_keeps_last_four() {
         assert_eq!(mask(""), "");
-        assert_eq!(mask("sk-abc12345"), "…2345");
+        assert_eq!(mask("sk-abc12345"), "sk-****2345");
+        assert_eq!(mask("plain-secret-value"), "****alue");
+        assert_eq!(mask("abcd1234"), "***", "短值不泄露");
         assert_eq!(mask("abcd"), "***", "短值不泄露");
         assert_eq!(mask("a"), "***");
     }
