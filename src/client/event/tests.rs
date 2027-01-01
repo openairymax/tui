@@ -168,7 +168,7 @@ fn child_session() {
         std::process::exit(2);
     }
     emit(r#"{"schema":1,"seq":2,"ts":2,"type":"run_start","payload":{"task_id":"t1"}}"#);
-    emit(r#"{"schema":1,"seq":3,"ts":3,"type":"run_end","payload":{"status":"completed"}}"#);
+    emit(r#"{"schema":1,"seq":3,"ts":3,"type":"run_end","payload":{"data":{"status":"completed","reason":"done","usage":{}}}}"#);
     std::process::exit(0);
 }
 

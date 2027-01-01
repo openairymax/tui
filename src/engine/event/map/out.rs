@@ -44,8 +44,13 @@ pub(crate) fn read(kind: &str, p: &Value) -> Option<Outcome> {
 /// 身份（会话/任务/计划）在帧信封上，data 段只带统计量，投影时并入，
 /// 保证终态载荷自带定位信息（§23.1.5 终态三件套的一条事实源）。
 fn end(p: &Value) -> Option<Outcome> {
-    let mut data = p.pointer("/data").cloned().unwrap_or_default();
-    if let Value::Object(m) = &mut data {
+    let data = p.get("data")?;
+    if !data.is_object() {
+        return None;
+    }
+    let status = data.get("status").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let mut merged = data.clone();
+    if let Value::Object(m) = &mut merged {
         for (dst, src) in [
             ("session_id", "session_id"),
             ("task_id", "run_id"),
@@ -56,9 +61,9 @@ fn end(p: &Value) -> Option<Outcome> {
             }
         }
     }
-    field(p, "status").map(|status| Outcome::End {
-        status,
-        data: data.to_string(),
+    Some(Outcome::End {
+        status: status.to_string(),
+        data: merged.to_string(),
     })
 }
 
@@ -153,6 +158,29 @@ mod tests {
                 "plan_id": "plan-1"
             })
         );
+    }
+
+    /// 本地终态必须带 data 段与 status；取消/失败不会被当成空成功。
+    #[test]
+    fn local_run_end_requires_data() {
+        assert_eq!(read("run_end", &json!({"status": "completed"})), None);
+        for status in ["cancelled", "failed"] {
+            let frame = json!({
+                "type": "run_end",
+                "data": {
+                    "status": status,
+                    "reason": status,
+                    "usage": {"prompt": 0, "completion": 0, "total": 0}
+                }
+            });
+            let Some(Outcome::End { status: got, data }) = read("run_end", &frame) else {
+                panic!("带 data 的终态帧应被收下");
+            };
+            assert_eq!(got, status);
+            let parsed: serde_json::Value = serde_json::from_str(&data).unwrap();
+            assert_eq!(parsed["reason"], status);
+            assert!(parsed["usage"].is_object());
+        }
     }
 
     /// 失败三件套按 D-10 原样取用：原因、人话、动作各就各位。
