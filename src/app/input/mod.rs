@@ -331,7 +331,6 @@ impl App {
         self.cursor = word_start + next.len();
     }
 }
-}
 
 /// 折叠占位文案（§6.4 #3 固定格式：`[已粘贴 N KB · M 行]`）。
 ///
