@@ -31,6 +31,10 @@ use super::probe::{self, Caps, Src};
 use super::screen::Mode;
 use crate::budget::CAP_PROBE_TIMEOUT_MS;
 
+mod clip;
+use clip::{emit_seq, osc52, platform_copy};
+pub(crate) use clip::notify;
+
 thread_local! {
     /// 渲染故障隔离窗口（§5A.3 W10）：L5 合成层在 `catch_unwind` 区间置位。
     /// 按线程隔离——panic 钩子运行于 panic 发生的线程，故窗口内的 panic 能被
