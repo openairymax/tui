@@ -69,7 +69,7 @@ pub(super) fn down(app: &mut App, key: KeyEvent) {
     }
 }
 
-pub(super) fn pgup(app: &mut App, key: KeyEvent) {
+pub(super) fn pgup(app: &mut App, _key: KeyEvent) {
     // PgUp：IME 拼音态翻上一页（微信式）；记忆面板翻记录窗口；
     // 思考链/焦点视图翻页；否则滚动上翻
     if app.ime_visible() {
@@ -99,7 +99,7 @@ pub(super) fn pgup(app: &mut App, key: KeyEvent) {
     }
 }
 
-pub(super) fn pgdn(app: &mut App, key: KeyEvent) {
+pub(super) fn pgdn(app: &mut App, _key: KeyEvent) {
     // PgDn：IME 拼音态翻下一页（微信式）；记忆面板翻记录窗口；
     // 思考链/焦点视图翻页；否则滚动下翻
     if app.ime_visible() {
