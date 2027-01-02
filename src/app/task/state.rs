@@ -8,7 +8,7 @@ impl App {
     ///
     /// 阶段迁移是排查任务流问题的关键节点：Chat → GCCP → GRAD → Executing，
     /// 每次迁移都留下 info 级埋点（含来源/目标阶段与中文名），便于事后回溯。
-    pub(super) fn set_flow_phase(&mut self, to: FlowPhase) {
+    pub(in crate::app) fn set_flow_phase(&mut self, to: FlowPhase) {
         let from = self.flow_phase;
         if from != to {
             log::info!("flow_phase: {:?} -> {:?}（{}）", from, to, to.label());
@@ -20,7 +20,7 @@ impl App {
     ///
     /// 人工中止（Ctrl+X）与自然完成/复位都会经过此处，状态迁移是任务
     /// 控制问题排查的关键节点；暂停不经此处，只由 `task_state` 事件驱动。
-    pub(super) fn set_task_control(&mut self, to: TaskControl) {
+    pub(in crate::app) fn set_task_control(&mut self, to: TaskControl) {
         let from = self.task_control;
         if from != to {
             log::info!("task_control: {:?} -> {:?}（{}）", from, to, to.label());
@@ -31,7 +31,7 @@ impl App {
     /// 任务集状态迁移（C-14-07）唯一入口：记录迁移轨迹，供事故复盘对账。
     /// D-13：唯一事实源在服务端（协议 task_state 事件与 agent.turns 台账），
     /// 本地不再落第二事实源文件。
-    pub(super) fn set_task_state(&mut self, to: TaskState) {
+    pub(in crate::app) fn set_task_state(&mut self, to: TaskState) {
         let from = self.task_state;
         if from != to {
             log::info!("task_state: {:?} -> {:?}（{}）", from, to, to.label());
@@ -42,7 +42,7 @@ impl App {
     /// C-15：task_state 事件 → 任务集状态（D-13 事实源取代 run_end 推断）。
     /// needs_intent 门禁帧已由客户端转译为 RunResponse.needs_intent，不经
     /// 本路径；未知状态忽略（宽容读取）。
-    pub(super) fn observe_task_state(&mut self, state: &str) {
+    pub(in crate::app) fn observe_task_state(&mut self, state: &str) {
         let Some(to) = gccp::task_state_of(state) else {
             return;
         };
@@ -51,7 +51,7 @@ impl App {
 
     /// C-17：判据复核结果上屏（唯一呈现出口）。通过时给条数，未通过时给
     /// 逐项 type/expect/实际值；无 verification 字段时静默（旧引擎/无判据）。
-    pub(super) fn show_verify(&mut self, r: &RunResponse) {
+    pub(in crate::app) fn show_verify(&mut self, r: &RunResponse) {
         let v = match r.verification.as_ref() {
             Some(v) => v,
             None => return,
@@ -77,7 +77,7 @@ impl App {
     ///
     /// 事实源只认 `run_end.status`（D-13 落地后为 `task_state` 事件），
     /// 正文标记不参与本状态迁移。
-    pub(super) fn observe_run_end(&mut self, r: &RunResponse) -> bool {
+    pub(in crate::app) fn observe_run_end(&mut self, r: &RunResponse) -> bool {
         // D-13：task_state 事件是唯一事实源。若已收终态与 run_end.status
         // 冲突（例如事件已 failed、结果帧却说 completed），以 task_state
         // 为准并告警——两条通道各自改写界面会让用户看到互相矛盾的结论。
@@ -141,7 +141,7 @@ impl App {
     }
 
     /// 非预算类中断 → 失败态（C-14-07）：禁止静默停留执行中。
-    pub(super) fn enter_task_failure(&mut self, reason: &str) {
+    pub(in crate::app) fn enter_task_failure(&mut self, reason: &str) {
         self.resume_token = None;
         self.set_task_state(TaskState::Failed);
         self.add_message(
@@ -151,7 +151,7 @@ impl App {
     }
 
     /// D-12：消费 agent.turns 查询结果——取最近一条 paused 回合的令牌续跑。
-    pub(super) fn apply_turn_state(&mut self, res: Result<serde_json::Value>) {
+    pub(in crate::app) fn apply_turn_state(&mut self, res: Result<serde_json::Value>) {
         let value = match res {
             Ok(v) => v,
             Err(e) => {
@@ -178,7 +178,7 @@ impl App {
     }
 
     /// 阻断态三选（继续/放弃/查看失败步骤）。返回是否已消费本次输入。
-    pub(super) fn handle_blocked_choice(&mut self, input: &str) -> bool {
+    pub(in crate::app) fn handle_blocked_choice(&mut self, input: &str) -> bool {
         match input {
             "继续" | "continue" => {
                 self.resume_blocked_task();
@@ -278,7 +278,7 @@ impl App {
 ///
 /// 纯函数（不读 App 状态），便于直测；令牌缺失或为空都按「不可续跑」处理，
 /// 由调用方给出重新下发的提示。
-pub(super) fn paused_token(value: &serde_json::Value) -> Option<String> {
+pub(in crate::app) fn paused_token(value: &serde_json::Value) -> Option<String> {
     value
         .get("turns")?
         .as_array()?

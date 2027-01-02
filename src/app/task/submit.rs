@@ -331,7 +331,7 @@ impl App {
     /// C-15：任务目标门禁（needs_intent）呈现——展示服务端裁决依据与缺失
     /// 槽位，随后进入 GCCP 目标确认。门禁由服务端判定，客户端不得以默认
     /// 答案绕过（r5d）；本方法不发起任何引擎/工具调用。
-    pub(super) fn present_needs_intent(&mut self, intent: &serde_json::Value, input: &str) {
+    pub(in crate::app) fn present_needs_intent(&mut self, intent: &serde_json::Value, input: &str) {
         let message = intent
             .get("message")
             .and_then(|m| m.as_str())
@@ -368,7 +368,7 @@ impl App {
     /// C-17：needs_criteria 门禁呈现——任务模式缺可执行判据时，服务端拒绝
     /// 启动（零引擎/零工具调用）。此处如实给出所需判据形态与示例，并退回
     /// 对话，由用户补充后重新提交。
-    pub(super) fn show_needs_crit(&mut self, nc: &serde_json::Value) {
+    pub(in crate::app) fn show_needs_crit(&mut self, nc: &serde_json::Value) {
         let msg = nc
             .get("message")
             .and_then(|m| m.as_str())
@@ -401,11 +401,11 @@ impl App {
     }
 }
 
-pub(super) const TASK_USAGE: &str =
+pub(in crate::app) const TASK_USAGE: &str =
     "用法：/task <任务目标>（显式进入任务集，先完成 GCCP/GRAD 确认）";
 
 /// 解析显式任务命令：None = 非 /task；Err = 用法提示；Ok = 目标文本。
-pub(super) fn parse_task_cmd(input: &str) -> Option<Result<String, &'static str>> {
+pub(in crate::app) fn parse_task_cmd(input: &str) -> Option<Result<String, &'static str>> {
     let prefix = input.get(..5)?;
 
     if !prefix.eq_ignore_ascii_case("/task") {
