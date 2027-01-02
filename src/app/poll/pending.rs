@@ -280,7 +280,7 @@ impl App {
             let turns = matches!(&p.kind, PendingKind::TurnState);
             match self.take_query(&qid) {
                 Some(Ok(v)) if turns => PendingOutcome::Turns(Ok(v)),
-                Some(Ok(v)) => PendingOutcome::Run(super::query::complete_reply(&v)),
+                Some(Ok(v)) => PendingOutcome::Run(super::super::query::complete_reply(&v)),
                 Some(Err(e)) if turns => PendingOutcome::Turns(Err(anyhow!(e))),
                 Some(Err(e)) => PendingOutcome::Run(Err(anyhow!(e))),
                 None if !self.pipe_alive() => {
