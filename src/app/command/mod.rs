@@ -331,7 +331,8 @@ impl App {
     }
 }
 
+/// 工具轨迹面板翻页步长（行）。
 const TRACE_PAGE: usize = 10;
 
 mod mem;
-pub(super) use mem::{MemHit, MemHits, MemStage, OpsStage};
+pub(super) use mem::{MemStage, OpsStage};

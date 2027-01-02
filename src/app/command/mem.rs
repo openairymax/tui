@@ -157,8 +157,6 @@ impl App {
 /// /mem 检索超时（检索 + 至多 MEM_HITS_MAX 次 mem.get 的整体预算）。
 const MEM_TIMEOUT_MS: u64 = 8_000;
 
-/// 工具轨迹面板翻页步长（行）。
-
 /// /mem 检索在途状态：先取命中 id（mem.search），再逐条补正文（mem.get）。
 pub(in crate::app) enum MemStage {
     Search {
