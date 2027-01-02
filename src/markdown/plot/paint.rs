@@ -7,11 +7,12 @@ use ratatui::{
     text::{Line, Span},
 };
 
+use crate::engine::grid;
 use crate::style;
 
 use super::{glyph_at, Chart};
 
-fn paint(chart: &Chart, indent: usize, base: Style) -> Vec<Line<'static>> {
+pub(super) fn paint(chart: &Chart, indent: usize, base: Style) -> Vec<Line<'static>> {
     let lead = " ".repeat(indent + 2);
     let mut out: Vec<Line<'static>> = Vec::new();
 
@@ -156,4 +157,3 @@ fn palette(i: usize) -> Color {
     }
 }
 
-/// 降级：原样回吐 fence 内容（折行而非截断，语义零丢失），仍受宽度不变量约束。
