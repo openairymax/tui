@@ -27,7 +27,7 @@ use crate::style;
 use eval::{compile, eval, Tok};
 use paint::{paint, palette};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
 };
 
