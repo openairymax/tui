@@ -10,4 +10,5 @@ mod state;
 mod submit;
 
 pub(super) use state::paused_token;
+#[cfg(test)]
 pub(super) use submit::{parse_task_cmd, TASK_USAGE};
