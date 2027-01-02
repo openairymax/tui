@@ -10,7 +10,7 @@ use ratatui::{
 use crate::engine::grid;
 use crate::style;
 
-use super::Chart;
+use super::{Chart, CANVAS_ROWS};
 
 pub(super) fn paint(chart: &Chart, indent: usize, base: Style) -> Vec<Line<'static>> {
     let lead = " ".repeat(indent + 2);
