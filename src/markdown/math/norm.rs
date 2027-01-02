@@ -5,7 +5,7 @@
 ///
 /// 代码区（围栏、行内代码、缩进代码块）内的反斜杠一律原样保留；未配对或
 /// 反斜杠被转义（`\\(`）的场合不改写，避免把普通文本误判成公式。
-pub(super) fn norm_src(src: &str) -> String {
+pub(in crate::markdown) fn norm_src(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut fence: Option<(char, usize)> = None;
     let mut prev_blank = true;

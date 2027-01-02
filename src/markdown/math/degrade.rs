@@ -4,7 +4,7 @@
 use super::sym::{silent, sym};
 
 /// 数学片段降级：LaTeX → 终端可读线性表达式（产物无反斜杠）。
-pub(super) fn degrade(tex: &str) -> String {
+pub(in crate::markdown) fn degrade(tex: &str) -> String {
     let chars: Vec<char> = tex.chars().collect();
     let mut buf = String::with_capacity(tex.len());
     let mut i = 0;
