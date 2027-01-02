@@ -18,10 +18,12 @@ mod parse;
 mod patch;
 mod text;
 
-pub use model::{ModelRow, ModelYaml, SlotsCfg, ThinkCfg};
+pub use model::{ModelRow, ModelYaml, ThinkCfg};
 pub use parse::{model_yaml_path, read_model_yaml};
 pub use patch::{patch_model_yaml, set_default_model};
+#[cfg(test)]
 use parse::parse_model_yaml;
+#[cfg(test)]
 use patch::{build_minimal_yaml, patch_default_model, patch_lines};
 
 #[cfg(test)]
