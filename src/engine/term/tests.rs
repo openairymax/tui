@@ -5,8 +5,6 @@
 use super::clip::b64;
 use super::*;
 
-use super::*;
-
 #[test]
 fn b64_matches_rfc4648_vectors() {
     let cases = [
