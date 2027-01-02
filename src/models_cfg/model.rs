@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
 
-use std::path::PathBuf;
 
 /// 模型连接表一行（与 model.yaml v2 字段一一对应；高级配置缺省走 llm_d 默认）。
 #[derive(Debug, Clone, Default)]
@@ -85,4 +84,3 @@ pub struct SlotsCfg {
     pub t1p: String,
 }
 
-/// model.yaml 路径：$AIRY_HOME/config/model.yaml（HOME 回退 ~/.airymaxrt）。

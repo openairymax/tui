@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
 
-fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
+pub(super) fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
     let idx = trimmed.find(':')?;
     let k = trimmed[..idx].trim();
     if k.is_empty() || k.contains(' ') {

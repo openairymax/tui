@@ -165,5 +165,3 @@ fn set_row_field(row: &mut ModelRow, k: &str, v: &str) {
     }
 }
 
-/// 就地更新 model.yaml：patch models 表第 idx 行 + think 段。
-///
