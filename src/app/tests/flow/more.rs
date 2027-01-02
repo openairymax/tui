@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::memory::MirrorMemory;
-use std::time::Duration;
 
 /// 缺口④（0.1.20）：Plugins 面板整表滚动——翻页偏移只增不减到负、封顶不回绕。
 #[test]
