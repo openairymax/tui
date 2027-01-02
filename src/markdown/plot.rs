@@ -25,7 +25,7 @@ mod paint;
 use crate::engine::grid;
 use crate::style;
 use eval::{compile, eval, Tok};
-use paint::paint;
+use paint::{paint, palette};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},

@@ -10,7 +10,7 @@ use ratatui::{
 use crate::engine::grid;
 use crate::style;
 
-use super::{glyph_at, Chart};
+use super::Chart;
 
 pub(super) fn paint(chart: &Chart, indent: usize, base: Style) -> Vec<Line<'static>> {
     let lead = " ".repeat(indent + 2);
@@ -146,7 +146,7 @@ fn run_span(s: &str, fg: Color, bg: Option<Color>, base: Style) -> Span<'static>
 }
 
 /// 序列调色板（与图例一一对应；颜色取自本仓设计令牌，无第二套调色板）。
-fn palette(i: usize) -> Color {
+pub(super) fn palette(i: usize) -> Color {
     match i % 6 {
         0 => style::primary(),
         1 => style::accent(),
